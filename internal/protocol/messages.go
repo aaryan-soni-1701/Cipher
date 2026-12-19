@@ -65,6 +65,7 @@ type FileEntry struct {
 // Offer lists what the sender wants to send. Sender → receiver.
 type Offer struct {
 	TransferID string      `json:"transferID"`
+	ChunkSize  uint32      `json:"chunkSize"`
 	Files      []FileEntry `json:"files"`
 }
 

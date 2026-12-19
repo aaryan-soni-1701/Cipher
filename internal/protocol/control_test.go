@@ -17,7 +17,7 @@ func allMessages() []Message {
 		PairOK{},
 		PairFail{AttemptsLeft: 3},
 		SASConfirm{OK: true},
-		Offer{TransferID: "t1", Files: []FileEntry{
+		Offer{TransferID: "t1", ChunkSize: 1 << 20, Files: []FileEntry{
 			{ID: 0, Path: "a.txt", Size: 10},
 			{ID: 1, Path: "dir/b.bin", Size: 1<<64 - 1},
 		}},

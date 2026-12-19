@@ -46,13 +46,12 @@ Android or iOS, Wi-Fi Direct, Bluetooth, internet relay, accounts, cloud anythin
 
 ### Transfer
 - [ ] Send **files and folders** (folder structure preserved).
-- [ ] **Chunking:** 1 MiB chunks (configurable), framed as
+- [x] **Chunking:** 1 MiB chunks (configurable), framed as
       `[fileID u32][chunkIndex u64][length u32][data]`.
-      *(Stage 1: frame encode/decode with size checks done; chunking files is stage 2.)*
-- [ ] **Parallel streams:** one control stream plus N data streams (default 4, configurable).
-- [ ] **Stream to disk:** preallocate the destination `<name>.part` and write with `WriteAt`.
+- [x] **Parallel streams:** one control stream plus N data streams (default 4, configurable).
+- [x] **Stream to disk:** preallocate the destination `<name>.part` and write with `WriteAt`.
       Rename on completion.
-- [ ] **Integrity:** the sender computes the BLAKE3 hash of each file while sending; the receiver
+- [x] **Integrity:** the sender computes the BLAKE3 hash of each file while sending; the receiver
       verifies it after writing. A mismatch marks the file failed.
 - [ ] **Resume:** the receiver keeps a sidecar `<name>.cipher-resume` with a bitmap of completed
       chunks (flushed every ~64 chunks). On reconnect it sends `RESUME` with the bitmap, and
@@ -110,7 +109,7 @@ Sending is a physical gesture: you flick the file up and away toward the other d
 | `PAIR {code}` | sender → receiver | prove knowledge of the pairing code |
 | `PAIR_OK` / `PAIR_FAIL {attemptsLeft}` | receiver → sender | result |
 | `SAS_CONFIRM {ok}` | both | user confirmed the emojis match |
-| `OFFER {transferID, files:[{id, path, size}]}` | sender → receiver | what will be sent |
+| `OFFER {transferID, chunkSize, files:[{id, path, size}]}` | sender → receiver | what will be sent |
 | `ACCEPT {transferID, resume:{fileID: bitmapBase64}}` / `REJECT` | receiver → sender | decision, plus chunks already held |
 | `FILE_DONE {fileID, blake3}` | sender → receiver | file finished, expected hash |
 | `VERIFIED {fileID, ok}` | receiver → sender | integrity result |
@@ -138,13 +137,17 @@ Build one stage at a time. **After each stage, stop.** The user tests it by hand
 - **You'll have:** a compiling project with tested protocol code.
 - **Try it:** `go test -race ./...` is green, and CI is green on GitHub.
 
-### Stage 2: Core transfer (~3 h)
+### Stage 2: Core transfer (~3 h) ✅ done
 - Send one file between two instances over QUIC (terminal only, `cipher send` / `cipher receive`).
 - 1 MiB chunks, preallocated `.part` file, `WriteAt`, rename on completion.
 - BLAKE3 hash while sending, verified on the receiver.
 - Parallel data streams (default 4), then measure the speedup vs 1 stream.
 - **You'll have:** a fast, encrypted file sender that runs in the terminal.
 - **Try it:** send a 2–5 GB file between two terminals; hashes match; RAM stays flat.
+- *Measured (cloud VM, 4 vCPU, localhost, 2 GiB, 1 MiB chunks):* 1 stream 310–331 MB/s,
+  2 streams 330, 4 streams 324–374, 8 streams 321 MB/s; peak RSS 18–34 MiB per side.
+  Localhost is CPU-bound (both peers share 4 vCPUs), so streams don't help here; re-measure
+  on a real Wi-Fi link in stage 6.
 
 ### Stage 3: Reliability (~3 h)
 - Resume: bitmap sidecar, RESUME in ACCEPT; only missing chunks are re-sent.

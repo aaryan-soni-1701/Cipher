@@ -25,13 +25,26 @@ var (
 	ErrBadPeerCert = errors.New("transport: peer must present exactly one Ed25519 certificate")
 )
 
-// quicConfig holds QUIC settings shared by both sides. Flow-control windows
-// are left at quic-go defaults until stage 2 measures throughput.
+// Limits that bound memory per connection. MaxIncomingStreams must be at
+// least 1 control + transfer.MaxStreams (16) data streams.
+const (
+	MaxIncomingStreams         = 32
+	MaxStreamReceiveWindow     = 16 << 20 // per stream, bytes in flight
+	MaxConnectionReceiveWindow = 64 << 20 // whole connection
+)
+
+// quicConfig holds QUIC settings shared by both sides. The receive windows
+// start small and quic-go grows them up to the max as the link proves fast;
+// larger windows keep a fast LAN busy at the cost of buffered memory.
 func quicConfig() *quic.Config {
 	return &quic.Config{
-		HandshakeIdleTimeout: 10 * time.Second,
-		MaxIdleTimeout:       30 * time.Second,
-		KeepAlivePeriod:      10 * time.Second,
+		HandshakeIdleTimeout:       10 * time.Second,
+		MaxIdleTimeout:             30 * time.Second,
+		KeepAlivePeriod:            10 * time.Second,
+		MaxIncomingStreams:         MaxIncomingStreams,
+		MaxIncomingUniStreams:      -1, // we only use bidirectional streams
+		MaxStreamReceiveWindow:     MaxStreamReceiveWindow,
+		MaxConnectionReceiveWindow: MaxConnectionReceiveWindow,
 	}
 }
 
