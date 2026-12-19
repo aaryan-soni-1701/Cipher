@@ -109,6 +109,7 @@ type ritem struct {
 
 // rfile is the receiver's state for one offered file.
 type rfile struct {
+	idx      int // position in the offer (OnFile's index)
 	e        protocol.FileEntry
 	item     *ritem
 	rpath    string // path inside item.fsys, OS separators
@@ -138,7 +139,7 @@ func (r *receiver) run() (Result, error) {
 	if s.ctl, err = s.conn.AcceptStream(s.ctx); err != nil {
 		return res, s.fail(peerErr(err))
 	}
-	peer, err := s.exchangeHello(r.o.Name, true)
+	peer, err := s.exchangeHello(r.o.Name, r.o.Port, true)
 	if err != nil {
 		return res, s.fail(err)
 	}
@@ -149,6 +150,12 @@ func (r *receiver) run() (Result, error) {
 	m, err := protocol.ReadMessage(s.ctl)
 	if err != nil {
 		return res, s.fail(peerErr(err))
+	}
+	if _, ok := m.(protocol.Done); ok { // pairing only: nothing offered
+		res.PairOnly = true
+		s.finish(nil)
+		s.linger() // closes our side of the stream; the sender then closes
+		return res, nil
 	}
 	offer, ok := m.(protocol.Offer)
 	if !ok {
@@ -191,6 +198,22 @@ func (r *receiver) run() (Result, error) {
 	}
 	if r.o.OnProgress != nil {
 		r.o.OnProgress(r.bytes, r.total)
+	}
+	if r.o.OnFiles != nil {
+		list := make([]FileResult, len(r.files))
+		for i, f := range r.files {
+			list[i] = FileResult{Path: f.e.Path, Size: f.e.Size}
+		}
+		r.o.OnFiles(list)
+	}
+	if r.o.OnFile != nil {
+		r.mu.Lock()
+		for _, f := range r.files {
+			if f.written > 0 {
+				r.o.OnFile(f.idx, r.fileDone(f), FileActive)
+			}
+		}
+		r.mu.Unlock()
 	}
 
 	r.ready = make(chan *rfile, len(r.files))
@@ -264,7 +287,7 @@ func (r *receiver) plan(o protocol.Offer) {
 		if rest != "" {
 			it.isDir = true
 		}
-		f := &rfile{e: e, item: it, rpath: filepath.FromSlash(rest), n: NumChunks(e.Size, o.ChunkSize)}
+		f := &rfile{idx: len(r.files), e: e, item: it, rpath: filepath.FromSlash(rest), n: NumChunks(e.Size, o.ChunkSize)}
 		it.files = append(it.files, f)
 		r.files = append(r.files, f)
 		r.byID[e.ID] = f
@@ -601,10 +624,13 @@ func (r *receiver) markWritten(f *rfile, idx, nbytes uint64) {
 	r.dirty++
 	r.bytes += nbytes
 	r.receivedBytes += nbytes
-	complete, b, total := f.written == f.n, r.bytes, r.total
+	complete, b, total, fdone := f.written == f.n, r.bytes, r.total, r.fileDone(f)
 	r.mu.Unlock()
 	if r.o.OnProgress != nil {
 		r.o.OnProgress(b, total)
+	}
+	if r.o.OnFile != nil {
+		r.o.OnFile(f.idx, fdone, FileActive)
 	}
 	if complete {
 		f.closeHandle() // all chunks written, so no other stream is using it
@@ -639,6 +665,13 @@ func (r *receiver) verifier() {
 		r.dirty++
 		last := r.resolved == len(r.files)
 		r.mu.Unlock()
+		if r.o.OnFile != nil {
+			if ok {
+				r.o.OnFile(f.idx, f.e.Size, FileVerified)
+			} else {
+				r.o.OnFile(f.idx, 0, FileFailed)
+			}
+		}
 
 		v := protocol.Verified{FileID: f.e.ID, OK: ok}
 		if last {
@@ -650,6 +683,15 @@ func (r *receiver) verifier() {
 			return
 		}
 	}
+}
+
+// fileDone is how many of f's bytes are on disk. Callers hold r.mu.
+func (r *receiver) fileDone(f *rfile) uint64 {
+	d := f.written * uint64(r.chunk)
+	if d > f.e.Size {
+		d = f.e.Size
+	}
+	return d
 }
 
 func (r *receiver) verify(f *rfile) (bool, error) {

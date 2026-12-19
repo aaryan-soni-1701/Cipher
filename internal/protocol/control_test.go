@@ -13,6 +13,7 @@ import (
 func allMessages() []Message {
 	return []Message{
 		Hello{Name: "laptop-a", Version: "1"},
+		Hello{Name: "laptop-b", Version: "1", Port: 52987},
 		Pair{Method: PairCode, Code: "123456"},
 		Pair{Method: PairSAS},
 		SASCommit{Commit: make([]byte, 32)},
@@ -106,6 +107,8 @@ func TestReadMessageRejectsBadInput(t *testing.T) {
 		{"negative size", framed(`{"type":"OFFER","body":{"transferID":"t","files":[{"id":1,"path":"a","size":-5}]}}`), ErrMalformed},
 		{"trailing garbage", framed(`{"type":"DONE"}xx`), ErrMalformed},
 		{"missing body for HELLO", framed(`{"type":"HELLO"}`), ErrMalformed},
+		{"port too big", framed(`{"type":"HELLO","body":{"name":"a","version":"1","port":65536}}`), ErrMalformed},
+		{"negative port", framed(`{"type":"HELLO","body":{"name":"a","version":"1","port":-1}}`), ErrMalformed},
 		{"null body for PAIR", framed(`{"type":"PAIR","body":null}`), ErrMalformed},
 	}
 	for _, c := range cases {

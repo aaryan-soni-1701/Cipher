@@ -4,7 +4,10 @@
 // computer's host name, the user name or the OS.
 //
 // What discovery finds is not trusted: anyone on the network can advertise
-// any name. Pairing (the number check) authenticates the device.
+// any name. Pairing (the number check) authenticates the device. The
+// advertised certificate fingerprint only lets an app recognise a device it
+// has already paired with; the connection is then pinned to it, so a fake
+// advertisement can't impersonate that device.
 package discovery
 
 import (
@@ -23,6 +26,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/hashicorp/mdns"
+
+	"github.com/aaryan-soni-1701/cipher/internal/transport"
 )
 
 // Service is the DNS-SD service type Cipher advertises.
@@ -41,9 +46,10 @@ var quiet = log.New(io.Discard, "", 0)
 
 // Peer is a Cipher device found on the network.
 type Peer struct {
-	ID   string // random per launch
-	Name string // display name, e.g. "Blue Otter" (unverified)
-	Addr string // ip:port to dial
+	ID   string                // random per launch
+	Name string                // display name, e.g. "Blue Otter" (unverified)
+	Addr string                // ip:port to dial
+	FP   transport.Fingerprint // claimed certificate fingerprint (pin it, don't trust it)
 }
 
 // Advertiser announces this device until Close.
@@ -52,14 +58,15 @@ type Advertiser struct {
 	server *mdns.Server
 }
 
-// Advertise announces name on port at ips (this machine's LAN addresses).
-func Advertise(name string, port int, ips []net.IP) (*Advertiser, error) {
+// Advertise announces name on port at ips (this machine's LAN addresses),
+// with this launch's certificate fingerprint fp.
+func Advertise(name string, port int, ips []net.IP, fp transport.Fingerprint) (*Advertiser, error) {
 	idb := make([]byte, 8)
 	if _, err := rand.Read(idb); err != nil {
 		return nil, err
 	}
 	id := hex.EncodeToString(idb)
-	svc, err := newService(name, id, port, ips)
+	svc, err := newService(name, id, port, ips, fp)
 	if err != nil {
 		return nil, err
 	}
@@ -72,7 +79,7 @@ func Advertise(name string, port int, ips []net.IP) (*Advertiser, error) {
 
 // newService builds the advertisement. Every field is set explicitly: left
 // empty, the mdns library would fill in the computer's real host name.
-func newService(name, id string, port int, ips []net.IP) (*mdns.MDNSService, error) {
+func newService(name, id string, port int, ips []net.IP, fp transport.Fingerprint) (*mdns.MDNSService, error) {
 	if len(ips) == 0 {
 		return nil, errors.New("discovery: no network address to advertise")
 	}
@@ -81,7 +88,7 @@ func newService(name, id string, port int, ips []net.IP) (*mdns.MDNSService, err
 	}
 	instance := "cipher-" + id
 	host := instance + "." + domain
-	txt := []string{"v=" + txtVersion, "id=" + id, "name=" + name}
+	txt := []string{"v=" + txtVersion, "id=" + id, "name=" + name, "fp=" + fp.String()}
 	return mdns.NewMDNSService(instance, Service, domain, host, port, ips, txt)
 }
 
@@ -105,9 +112,10 @@ func validName(n string) bool {
 	return true
 }
 
-// parseTXT checks a peer's TXT record (untrusted) and extracts its ID and name.
-func parseTXT(fields []string) (id, name string, ok bool) {
-	var v string
+// parseTXT checks a peer's TXT record (untrusted) and extracts its ID, name
+// and claimed fingerprint.
+func parseTXT(fields []string) (id, name string, fp transport.Fingerprint, ok bool) {
+	var v, fpHex string
 	for _, f := range fields {
 		k, val, _ := strings.Cut(f, "=")
 		switch k {
@@ -117,12 +125,15 @@ func parseTXT(fields []string) (id, name string, ok bool) {
 			id = val
 		case "name":
 			name = val
+		case "fp":
+			fpHex = val
 		}
 	}
-	if v != txtVersion || !idRE.MatchString(id) || !validName(name) {
-		return "", "", false
+	fp, err := transport.ParseFingerprint(fpHex)
+	if err != nil || fp.IsZero() || v != txtVersion || !idRE.MatchString(id) || !validName(name) {
+		return "", "", transport.Fingerprint{}, false
 	}
-	return id, name, true
+	return id, name, fp, true
 }
 
 // Browse lists Cipher devices that answer within wait, skipping selfID.
@@ -142,7 +153,7 @@ func Browse(ctx context.Context, wait time.Duration, selfID string) ([]Peer, err
 	var peers []Peer
 	seen := map[string]bool{}
 	for e := range entries {
-		id, name, ok := parseTXT(e.InfoFields)
+		id, name, fp, ok := parseTXT(e.InfoFields)
 		if !ok || id == selfID || seen[id] || e.Port < 1 || e.Port > 65535 {
 			continue
 		}
@@ -156,7 +167,7 @@ func Browse(ctx context.Context, wait time.Duration, selfID string) ([]Peer, err
 			continue
 		}
 		seen[id] = true
-		peers = append(peers, Peer{ID: id, Name: name, Addr: net.JoinHostPort(ip.String(), fmt.Sprint(e.Port))})
+		peers = append(peers, Peer{ID: id, Name: name, FP: fp, Addr: net.JoinHostPort(ip.String(), fmt.Sprint(e.Port))})
 	}
 	if err != nil && len(peers) == 0 {
 		return nil, fmt.Errorf("discovery: %w", err)

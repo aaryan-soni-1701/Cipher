@@ -26,7 +26,9 @@ type job struct {
 
 // sfile is the sender's state for one offered file.
 type sfile struct {
+	idx       int // position in the offer (OnFile's index)
 	src       Source
+	done      atomic.Uint64 // bytes written to streams, plus resumed bytes
 	n         uint64
 	toSend    atomic.Int64  // chunks still to write to a stream
 	sent      chan struct{} // closed when toSend reaches 0
@@ -62,7 +64,7 @@ func Send(ctx context.Context, conn *quic.Conn, paths []string, o Options) (Resu
 	offer := protocol.Offer{TransferID: rand.Text(), ChunkSize: o.ChunkSize, Dirs: dirs}
 	res := Result{Skipped: skipped}
 	for i, s := range srcs {
-		f := &sfile{src: s, n: NumChunks(s.Entry.Size, o.ChunkSize),
+		f := &sfile{idx: i, src: s, n: NumChunks(s.Entry.Size, o.ChunkSize),
 			sent: make(chan struct{}), hashed: make(chan struct{})}
 		files[i], byID[s.Entry.ID] = f, f
 		offer.Files = append(offer.Files, s.Entry)
@@ -81,7 +83,7 @@ func Send(ctx context.Context, conn *quic.Conn, paths []string, o Options) (Resu
 	if s.ctl, err = conn.OpenStreamSync(s.ctx); err != nil {
 		return res, s.fail(peerErr(err))
 	}
-	peer, err := s.exchangeHello(o.Name, false)
+	peer, err := s.exchangeHello(o.Name, o.Port, false)
 	if err != nil {
 		return res, s.fail(err)
 	}
@@ -147,6 +149,15 @@ func Send(ctx context.Context, conn *quic.Conn, paths []string, o Options) (Resu
 	}
 	if o.OnProgress != nil {
 		o.OnProgress(doneBytes.Load(), res.Size)
+	}
+	if o.OnFiles != nil {
+		o.OnFiles(append([]FileResult(nil), res.Files...))
+	}
+	for _, f := range files {
+		f.done.Store(f.skipBytes)
+		if o.OnFile != nil && f.skipBytes > 0 {
+			o.OnFile(f.idx, f.skipBytes, FileActive)
+		}
 	}
 	ctlMsgs := s.readControl()
 
@@ -232,6 +243,9 @@ func Send(ctx context.Context, conn *quic.Conn, paths []string, o Options) (Resu
 				if o.OnProgress != nil {
 					o.OnProgress(d, res.Size)
 				}
+				if fd := f.done.Add(uint64(l)); o.OnFile != nil {
+					o.OnFile(f.idx, fd, FileActive)
+				}
 			}
 			ds.Close()
 		})
@@ -278,6 +292,14 @@ func Send(ctx context.Context, conn *quic.Conn, paths []string, o Options) (Resu
 					return res, s.fail(fmt.Errorf("%w: duplicate VERIFIED", ErrProtocol))
 				}
 				results[m.FileID] = m.OK
+				if o.OnFile != nil {
+					f := byID[m.FileID]
+					if m.OK {
+						o.OnFile(f.idx, f.src.Entry.Size, FileVerified)
+					} else {
+						o.OnFile(f.idx, 0, FileFailed)
+					}
+				}
 			case protocol.Cancel:
 				return res, s.fail(fmt.Errorf("%w: %s", ErrCancelled, m.Reason))
 			default:

@@ -1,11 +1,12 @@
 // Command cipher shares files between two computers on the same local network.
 //
+//	cipher [--dir DIR] [--name NAME]   the app: opens in your browser
 //	cipher receive [--dir DIR] [--port N] [--name NAME] [--qr]
 //	cipher send (--peer NAME | --link LINK | --to IP:PORT --code CODE) FILE_OR_FOLDER...
 //	cipher peers
 //
-// Terminal only for now; the UI arrives in stage 5. An interrupted transfer
-// resumes when the same send is run again.
+// The terminal commands are for scripting and benchmarks. An interrupted
+// transfer resumes when the same send is run again.
 package main
 
 import (
@@ -16,6 +17,7 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -30,6 +32,7 @@ import (
 	"github.com/aaryan-soni-1701/cipher/internal/protocol"
 	"github.com/aaryan-soni-1701/cipher/internal/transfer"
 	"github.com/aaryan-soni-1701/cipher/internal/transport"
+	"github.com/aaryan-soni-1701/cipher/internal/ui"
 	"github.com/quic-go/quic-go"
 )
 
@@ -39,6 +42,8 @@ var version = "dev"
 const usage = `cipher: fast, private, offline file sharing on your local network
 
 Usage:
+  cipher [--dir DIR] [--name NAME] [--port N] [--ui-port N] [--no-browser]
+                 the app: opens in your web browser (on this computer only)
   cipher receive [--dir DIR] [--port N] [--name NAME] [--qr]
   cipher peers   [--wait 3s]
   cipher send --peer NAME            [options] FILE_OR_FOLDER...
@@ -48,7 +53,7 @@ Usage:
 
 Send options: [--streams N] [--chunk-size SIZE] [--name NAME] [--wait 3s]
 
-Start "receive" on one computer and leave it running; it shows its name, a
+Or, in the terminal: start "receive" on one computer and leave it running; it shows its name, a
 link and a 6-digit code. On the other computer, send to it by name (both
 screens then show a 6-digit number: check they match), by link (no check
 needed), or by address and code (plus the number check).
@@ -62,16 +67,18 @@ receiving folder.
 const askTimeout = 2 * time.Minute
 
 func main() {
-	if len(os.Args) < 2 {
-		fmt.Fprint(os.Stderr, usage)
-		os.Exit(2)
-	}
 	// Ctrl-C cancels ctx; transfers then stop cleanly and keep the .part file.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	cmd := "app"
+	if len(os.Args) > 1 {
+		cmd = os.Args[1]
+	}
 	var err error
-	switch os.Args[1] {
+	switch cmd {
+	case "app":
+		err = runApp(ctx, nil)
 	case "receive":
 		err = runReceive(ctx, os.Args[2:])
 	case "send":
@@ -83,7 +90,11 @@ func main() {
 	case "-h", "--help", "help":
 		fmt.Print(usage)
 	default:
-		fmt.Fprintf(os.Stderr, "cipher: unknown command %q\n\n%s", os.Args[1], usage)
+		if strings.HasPrefix(cmd, "-") { // app flags, e.g. cipher --dir X
+			err = runApp(ctx, os.Args[1:])
+			break
+		}
+		fmt.Fprintf(os.Stderr, "cipher: unknown command %q\n\n%s", cmd, usage)
 		os.Exit(2)
 	}
 	if err != nil {
@@ -105,6 +116,86 @@ func checkName(n string) error {
 			return errors.New("--name must not contain control characters")
 		}
 	}
+	return nil
+}
+
+// defaultDir is where the app saves received files: Downloads if there is
+// one, else the home folder.
+func defaultDir() string {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "."
+	}
+	if d := filepath.Join(home, "Downloads"); isDir(d) {
+		return d
+	}
+	return home
+}
+
+func isDir(p string) bool {
+	st, err := os.Stat(p)
+	return err == nil && st.IsDir()
+}
+
+func runApp(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("cipher", flag.ExitOnError)
+	dir := fs.String("dir", defaultDir(), "folder to save received files in")
+	name := fs.String("name", pairing.RandomName(), "display name shown to other devices")
+	port := fs.Int("port", 0, "UDP port for transfers (0 = any free port)")
+	uiPort := fs.Int("ui-port", 0, "local port for the page (0 = any free port)")
+	noBrowser := fs.Bool("no-browser", false, "don't open the browser; just print the link")
+	fs.Parse(args)
+	if *port < 0 || *port > 65535 || *uiPort < 0 || *uiPort > 65535 {
+		return errors.New("ports must be between 0 and 65535")
+	}
+	if err := checkName(*name); err != nil {
+		return err
+	}
+	if !isDir(*dir) {
+		return fmt.Errorf("--dir %s: not a folder", *dir)
+	}
+	abs, err := filepath.Abs(*dir)
+	if err != nil {
+		return err
+	}
+
+	id, err := transport.NewIdentity()
+	if err != nil {
+		return err
+	}
+	ln, err := transport.Listen(fmt.Sprintf("0.0.0.0:%d", *port), id)
+	if err != nil {
+		return err
+	}
+	defer ln.Close()
+	app, err := ui.NewApp(ui.Config{Dir: abs, Name: *name, ID: id, Listener: ln, IPs: lanIPs(), Discover: true})
+	if err != nil {
+		return err
+	}
+	defer app.Close()
+	srv, err := ui.Serve(app, *uiPort)
+	if err != nil {
+		return err
+	}
+	defer srv.Close()
+	srv.OnLogin = func(next string) {
+		fmt.Printf("\nOpened in your browser. To open Cipher in another browser, use this one-time link:\n  %s\n", next)
+	}
+
+	done := make(chan struct{})
+	go func() { app.Run(ctx); close(done) }()
+
+	url := srv.LoginURL()
+	fmt.Printf("Cipher is running as %q, saving received files in %s\n", *name, abs)
+	if !*noBrowser {
+		if err := ui.OpenBrowser(url); err != nil {
+			fmt.Println("Couldn't open a browser by itself.")
+		}
+	}
+	fmt.Printf("Open Cipher with this one-time link (it only works on this computer):\n  %s\n", url)
+	fmt.Println("Leave this window open while you use Cipher. Ctrl-C quits.")
+	<-done
+	fmt.Println("\nCipher stopped.")
 	return nil
 }
 
@@ -141,7 +232,7 @@ func runReceive(ctx context.Context, args []string) error {
 	for _, ip := range ips {
 		netIPs = append(netIPs, net.ParseIP(ip))
 	}
-	adv, err := discovery.Advertise(*name, p, netIPs)
+	adv, err := discovery.Advertise(*name, p, netIPs, id.Fingerprint)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Note: can't announce on the network (%v); use the link or code below.\n", err)
 	} else {

@@ -36,6 +36,9 @@ type Message interface {
 type Hello struct {
 	Name    string `json:"name"`
 	Version string `json:"version"`
+	// Port is the UDP port the sender's app receives on (0 = not receiving,
+	// e.g. the command-line sender), so a paired device can send back.
+	Port uint16 `json:"port,omitempty"`
 }
 
 // Pairing methods, chosen by the sender.

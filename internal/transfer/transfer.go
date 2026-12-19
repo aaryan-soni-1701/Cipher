@@ -60,6 +60,7 @@ type Options struct {
 	ChunkSize uint32 // sender: chunk size to use (receiver ignores)
 	Streams   int    // sender: number of parallel data streams
 	Name      string // display name sent in HELLO
+	Port      uint16 // our receiving port, sent in HELLO (0 = we don't receive)
 	// OnProgress, if set, is called after each chunk with bytes done so far.
 	// It is called from several goroutines at once, so it must be safe for
 	// concurrent use.
@@ -74,6 +75,34 @@ type Options struct {
 	// validated and fits on disk. Return nil to accept; any error declines.
 	// Nil accepts automatically.
 	Decide func(ctx context.Context, o OfferInfo) error
+
+	// OnFiles, if set, is called once, before any data moves, with the
+	// transfer's files (path and size) in offer order. OnFile's index refers
+	// to this list.
+	OnFiles func(files []FileResult)
+	// OnFile, if set, reports one file's progress: bytes done so far, then
+	// FileVerified or FileFailed once known. Called from several goroutines
+	// at once, like OnProgress.
+	OnFile func(index int, done uint64, state FileState)
+}
+
+// FileState is where one file of a transfer stands.
+type FileState int
+
+const (
+	FileActive   FileState = iota // waiting or moving
+	FileVerified                  // arrived and its BLAKE3 hash matched
+	FileFailed                    // arrived but the hash didn't match
+)
+
+func (s FileState) String() string {
+	switch s {
+	case FileVerified:
+		return "verified"
+	case FileFailed:
+		return "failed"
+	}
+	return "active"
 }
 
 // OfferInfo is what the receiving user sees before accepting.
@@ -142,6 +171,7 @@ type Skipped struct {
 
 // Result describes a transfer, complete or not.
 type Result struct {
+	PairOnly      bool // receiver: the sender only paired, offering nothing (see Pair)
 	Files         []FileResult
 	Items         []string  // receiver: final paths of fully received top-level items
 	Skipped       []Skipped // sender: entries not offered (symlinks, unsafe names...)
@@ -161,3 +191,6 @@ func (r Result) Verified() bool {
 	}
 	return len(r.Files) > 0
 }
+
+// FreeSpace reports the bytes available to us on dir's file system.
+func FreeSpace(dir string) (uint64, error) { return freeSpace(dir) }

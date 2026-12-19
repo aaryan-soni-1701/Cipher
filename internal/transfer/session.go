@@ -148,7 +148,7 @@ func (s *session) readControl() <-chan protocol.Message {
 
 // exchangeHello sends our HELLO and reads theirs (in the given order) and
 // checks the version.
-func (s *session) exchangeHello(name string, readFirst bool) (protocol.Hello, error) {
+func (s *session) exchangeHello(name string, port uint16, readFirst bool) (protocol.Hello, error) {
 	var peer protocol.Hello
 	read := func() error {
 		m, err := protocol.ReadMessage(s.ctl)
@@ -168,7 +168,7 @@ func (s *session) exchangeHello(name string, readFirst bool) (protocol.Hello, er
 		peer = h
 		return nil
 	}
-	write := func() error { return peerErr(s.send(protocol.Hello{Name: name, Version: Version})) }
+	write := func() error { return peerErr(s.send(protocol.Hello{Name: name, Version: Version, Port: port})) }
 	steps := []func() error{write, read}
 	if readFirst {
 		steps = []func() error{read, write}

@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/aaryan-soni-1701/cipher/internal/transport"
 )
 
 func lanIPs(t *testing.T) []net.IP {
@@ -25,14 +27,23 @@ func lanIPs(t *testing.T) []net.IP {
 	return ips
 }
 
+func testFP(t *testing.T) transport.Fingerprint {
+	id, err := transport.NewIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return id.Fingerprint
+}
+
 func TestAdvertiseAndBrowse(t *testing.T) {
 	ips := lanIPs(t)
-	a, err := Advertise("Blue Otter", 52987, ips)
+	a, err := Advertise("Blue Otter", 52987, ips, testFP(t))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer a.Close()
-	b, err := Advertise("Green Fox", 40001, ips)
+	bfp := testFP(t)
+	b, err := Advertise("Green Fox", 40001, ips, bfp)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -62,7 +73,7 @@ func TestAdvertiseAndBrowse(t *testing.T) {
 	if found == nil {
 		t.Fatalf("other device not found; got %v", peers)
 	}
-	if found.Name != "Green Fox" || !strings.HasSuffix(found.Addr, ":40001") {
+	if found.Name != "Green Fox" || !strings.HasSuffix(found.Addr, ":40001") || found.FP != bfp {
 		t.Fatalf("peer %+v", *found)
 	}
 }
@@ -73,7 +84,7 @@ func TestAdvertisementHasNoHostName(t *testing.T) {
 	if err != nil || host == "" {
 		t.Skip("no host name")
 	}
-	svc, err := newService("Blue Otter", "0123456789abcdef", 52987, []net.IP{net.IPv4(192, 168, 1, 5)})
+	svc, err := newService("Blue Otter", "0123456789abcdef", 52987, []net.IP{net.IPv4(192, 168, 1, 5)}, testFP(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -87,21 +98,27 @@ func TestAdvertisementHasNoHostName(t *testing.T) {
 }
 
 func TestParseTXT(t *testing.T) {
-	good := []string{"v=1", "id=0123456789abcdef", "name=Blue Otter"}
-	if id, name, ok := parseTXT(good); !ok || id != "0123456789abcdef" || name != "Blue Otter" {
-		t.Fatalf("good TXT rejected: %q %q %v", id, name, ok)
+	fp := "fp=" + strings.Repeat("ab", 32)
+	good := []string{"v=1", "id=0123456789abcdef", "name=Blue Otter", fp}
+	id, name, gotFP, ok := parseTXT(good)
+	if !ok || id != "0123456789abcdef" || name != "Blue Otter" || gotFP.String() != strings.Repeat("ab", 32) {
+		t.Fatalf("good TXT rejected: %q %q %v %v", id, name, gotFP, ok)
 	}
 	bad := map[string][]string{
-		"wrong version": {"v=2", "id=0123456789abcdef", "name=x"},
-		"no id":         {"v=1", "name=x"},
-		"short id":      {"v=1", "id=abc", "name=x"},
-		"no name":       {"v=1", "id=0123456789abcdef"},
-		"long name":     {"v=1", "id=0123456789abcdef", "name=" + strings.Repeat("x", 65)},
-		"control char":  {"v=1", "id=0123456789abcdef", "name=a\x1bb"},
-		"bad utf8":      {"v=1", "id=0123456789abcdef", "name=\xff"},
+		"wrong version": {"v=2", "id=0123456789abcdef", "name=x", fp},
+		"no id":         {"v=1", "name=x", fp},
+		"short id":      {"v=1", "id=abc", "name=x", fp},
+		"no name":       {"v=1", "id=0123456789abcdef", fp},
+		"long name":     {"v=1", "id=0123456789abcdef", "name=" + strings.Repeat("x", 65), fp},
+		"control char":  {"v=1", "id=0123456789abcdef", "name=a\x1bb", fp},
+		"bad utf8":      {"v=1", "id=0123456789abcdef", "name=\xff", fp},
+		"no fp":         {"v=1", "id=0123456789abcdef", "name=x"},
+		"short fp":      {"v=1", "id=0123456789abcdef", "name=x", "fp=abcd"},
+		"non-hex fp":    {"v=1", "id=0123456789abcdef", "name=x", "fp=" + strings.Repeat("zz", 32)},
+		"zero fp":       {"v=1", "id=0123456789abcdef", "name=x", "fp=" + strings.Repeat("00", 32)},
 	}
 	for name, txt := range bad {
-		if _, _, ok := parseTXT(txt); ok {
+		if _, _, _, ok := parseTXT(txt); ok {
 			t.Errorf("%s: accepted %q", name, txt)
 		}
 	}

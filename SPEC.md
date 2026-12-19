@@ -53,7 +53,9 @@ Android or iOS, Wi-Fi Direct, Bluetooth, internet relay, accounts, cloud anythin
       symlinks); cap message sizes; check that file sizes and chunk indices are in range;
       check free disk space before accepting.
       *(Free space counts only the bytes still to receive, plus 1% and 1 MiB of headroom.)*
-- [ ] **Local UI hardening:** bind to 127.0.0.1, random token in the URL, `Host` header check.
+- [x] **Local UI hardening:** bind to 127.0.0.1, random token in the URL, `Host` header check.
+      *(The URL's token is one-time: it becomes an HttpOnly, SameSite=Strict session cookie and a
+      new link replaces it. Changes also need a same-origin `Origin`; strict CSP, no inline code.)*
 - [x] **No logs** of file contents, keys or codes. No network calls outside the LAN.
 
 ### Transfer
@@ -70,18 +72,20 @@ Android or iOS, Wi-Fi Direct, Bluetooth, internet relay, accounts, cloud anythin
       the sender skips completed chunks.
 - [x] **Small files:** many small files reuse streams; there's no per-file handshake.
 - [x] **Cancel** from either side; partial files are kept for resume unless the user discards them.
-      *(CLI: delete the `.part` / `.cipher-resume` to discard; a Discard button comes with the UI in stage 5.)*
+      *(App: a "Discard partial files" button on the failed transfer. CLI: delete the `.part` / `.cipher-resume`.)*
 
 ### UI (local web page)
-- [ ] Nearby devices list with display names
-- [ ] Drag and drop files or folders, or pick with a file dialog. This **stages** them; it
-      doesn't send them.
-- [ ] **Swipe up to send** (the only way to send). See "Swipe-to-send" below.
-- [ ] Pairing screen: QR code, 6-digit code, 6-digit number check with Confirm / Abort
-- [ ] Incoming offer dialog: accept / reject
-- [ ] Progress per file and overall, **live MB/s graph**, time remaining
-- [ ] Final result: verified ✓ / failed ✗ per file
-- [ ] Dark mode, and a clean, minimal design
+- [x] Nearby devices list with display names
+- [x] Drag and drop files or folders, or pick with a file dialog. This **stages** them; it
+      doesn't send them. *(The browser never reveals paths, so "Choose files / folder" opens the
+      computer's own dialog (osascript, PowerShell, zenity or kdialog: no copy); dropped files are
+      streamed into a temporary staging folder first and deleted after sending.)*
+- [x] **Swipe up to send** (the only way to send). See "Swipe-to-send" below.
+- [x] Pairing screen: QR code, 6-digit code, 6-digit number check with Confirm / Abort
+- [x] Incoming offer dialog: accept / reject
+- [x] Progress per file and overall, **live MB/s graph**, time remaining
+- [x] Final result: verified ✓ / failed ✗ per file
+- [x] Dark mode, and a clean, minimal design
 
 ### Swipe-to-send
 Sending is a physical gesture: you flick the file up and away toward the other device.
@@ -118,7 +122,7 @@ Sending is a physical gesture: you flick the file up and away toward the other d
 ## Protocol (control stream messages, length-prefixed JSON)
 | Message | Direction | Purpose |
 |---|---|---|
-| `HELLO {name, version}` | both | identify, check version |
+| `HELLO {name, version, port}` | both | identify, check version; `port` = where the app receives (so a paired device can send back) |
 | `PAIR {method, code}` | sender → receiver | method `key` (link), `code` (typed), `sas` (discovery) or `paired` (earlier this run) |
 | `PAIR_OK` / `PAIR_FAIL {attemptsLeft}` | receiver → sender | result |
 | `SAS_COMMIT {commit}` | sender → receiver | SHA-256 of the sender's secret nonce |
@@ -129,7 +133,7 @@ Sending is a physical gesture: you flick the file up and away toward the other d
 | `FILE_DONE {fileID, blake3}` | sender → receiver | file finished, expected hash |
 | `VERIFIED {fileID, ok}` | receiver → sender | integrity result |
 | `CANCEL {reason}` | both | stop |
-| `DONE` | sender → receiver | all files sent |
+| `DONE` | sender → receiver | all files sent; sent instead of `OFFER` right after pairing, it means "pairing only" |
 
 Data streams carry only chunk frames. Each message has a max size (control 1 MiB, chunk
 header + configured chunk size).
@@ -192,7 +196,7 @@ Build one stage at a time. **After each stage, stop.** The user tests it by hand
   are refused; a declined offer writes nothing; a second sender gets "busy". Not testable
   here: two real laptops, Wi-Fi and hotspot.
 
-### Stage 5: The app (UI) (~4 h)
+### Stage 5: The app (UI) (~4 h) ✅ done
 - Local web UI (embedded, 127.0.0.1, session token, `Host` check), opened automatically.
 - Device bubbles at the top, file staging card at the bottom, **swipe-up-to-send** with
   threshold/velocity/target logic and the Up-arrow fallback.
@@ -200,6 +204,11 @@ Build one stage at a time. **After each stage, stop.** The user tests it by hand
 - Progress rings, live MB/s graph, time remaining, verified ✓ / failed ✗, dark mode.
 - **You'll have:** the full app.
 - **Try it:** the whole flow by hand on two laptops, with a mouse and a trackpad.
+- *Verified (cloud VM, two app instances, headless Chromium):* devices found over mDNS; pairing
+  by clicking a bubble showed the same number on both pages; swipe with real pointer events sent
+  1.57 GB at ~330 MB/s (SHA-256 matched); the offer dropped in on the receiver; sending back by
+  keyboard (↑) needed no number check; swipe without a paired device was blocked; the used login
+  link was refused. Not testable here: real file dialogs, trackpad/touch, two laptops.
 
 ### Stage 6: Finish and ship (~2–3 h)
 - `bench` skill: tune chunk size and stream count; record numbers.
@@ -246,3 +255,5 @@ Build one stage at a time. **After each stage, stop.** The user tests it by hand
 - Scanning a QR code with a laptop webcam (v1 shows the QR and a copyable link)
 - Folders over ~10,000 files (v1 caps one OFFER at 1 MiB): paginated or streamed offers
 - Resume without re-reading already-verified files on the sender (cache hashes)
+- Dropping files without the staging copy (stream them from the browser on demand)
+- Changing the download folder from the page (v1: `--dir`)
