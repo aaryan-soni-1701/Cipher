@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
@@ -33,6 +34,9 @@ import (
 func Receive(ctx context.Context, conn *quic.Conn, dir string, o Options) (Result, error) {
 	start := time.Now()
 	o, err := o.withDefaults()
+	if err == nil && o.Handshake == nil {
+		err = errors.New("transfer: Receive needs a pairing Handshake")
+	}
 	if err != nil {
 		conn.CloseWithError(codeError, "bad options")
 		return Result{}, err
@@ -134,7 +138,12 @@ func (r *receiver) run() (Result, error) {
 	if s.ctl, err = s.conn.AcceptStream(s.ctx); err != nil {
 		return res, s.fail(peerErr(err))
 	}
-	if _, err := s.exchangeHello(r.o.Name, true); err != nil {
+	peer, err := s.exchangeHello(r.o.Name, true)
+	if err != nil {
+		return res, s.fail(err)
+	}
+	// Pairing: nothing below runs for a sender that isn't authorised.
+	if err := r.o.Handshake(s.ctx, &Control{Conn: s.conn, Peer: peer, s: s}); err != nil {
 		return res, s.fail(err)
 	}
 	m, err := protocol.ReadMessage(s.ctl)
@@ -150,6 +159,26 @@ func (r *receiver) run() (Result, error) {
 	}
 	r.plan(offer)
 	res.Size = r.total
+
+	// Before asking the user: will it fit? Count only what is still missing
+	// (resume), plus a small margin for file-system overhead.
+	info := OfferInfo{Peer: peer.Name, Files: len(r.files), Size: r.total, Needed: r.total - r.resumable()}
+	for _, it := range r.items {
+		info.Items = append(info.Items, it.name)
+	}
+	if free, err := freeSpace(r.dir); err == nil && info.Needed+info.Needed/100+(1<<20) > free {
+		_ = s.send(protocol.Reject{TransferID: offer.TransferID, Reason: "not enough space"})
+		return res, s.fail(fmt.Errorf("%w: need %d bytes, %d free", ErrNoSpace, info.Needed, free))
+	}
+	if r.o.Decide != nil {
+		if err := r.o.Decide(s.ctx, info); err != nil {
+			_ = s.send(protocol.Reject{TransferID: offer.TransferID, Reason: "declined"})
+			if !errors.Is(err, ErrDeclined) {
+				err = fmt.Errorf("%w: %v", ErrDeclined, err)
+			}
+			return res, s.fail(err)
+		}
+	}
 
 	// Accepted: only now do we touch the disk.
 	for _, it := range r.items {
@@ -245,21 +274,61 @@ func (r *receiver) plan(o protocol.Offer) {
 
 // prepare sets up one item's staging area, reusing an earlier attempt's data
 // if its sidecar matches this offer exactly, and discarding it otherwise.
-func (r *receiver) prepare(it *ritem) error {
+// existing is what an earlier attempt left on disk for one item.
+type existing struct {
+	sc       *sidecar
+	scExists bool        // a sidecar file is there (maybe unreadable)
+	fi       fs.FileInfo // what is at the staging name, if anything
+	matched  bool        // the sidecar describes exactly this offer: resume
+	entries  []protocol.FileEntry
+}
+
+// look inspects an item's staging area without changing anything.
+func (r *receiver) look(it *ritem) existing {
 	it.stage, it.side = it.name+".part", it.name+".cipher-resume"
-	entries := make([]protocol.FileEntry, len(it.files))
+	var e existing
+	e.entries = make([]protocol.FileEntry, len(it.files))
 	for i, f := range it.files {
-		entries[i] = f.e
-		entries[i].Path = filepath.ToSlash(f.rpath)
+		e.entries[i] = f.e
+		e.entries[i].Path = filepath.ToSlash(f.rpath)
 		if !it.isDir {
-			entries[i].Path = it.name
+			e.entries[i].Path = it.name
 		}
 	}
-	sc, scExists := loadSidecar(r.root, it.side)
-	fi, statErr := r.root.Lstat(it.stage)
-	exists := statErr == nil
-	kindOK := exists && ((it.isDir && fi.IsDir()) || (!it.isDir && fi.Mode().IsRegular()))
-	matched := sc != nil && kindOK && sc.matches(entries, r.chunk)
+	e.sc, e.scExists = loadSidecar(r.root, it.side)
+	fi, err := r.root.Lstat(it.stage)
+	if err == nil {
+		e.fi = fi
+	}
+	kindOK := e.fi != nil && ((it.isDir && fi.IsDir()) || (!it.isDir && fi.Mode().IsRegular()))
+	e.matched = e.sc != nil && kindOK && e.sc.matches(e.entries, r.chunk)
+	return e
+}
+
+// resumable counts the bytes earlier attempts already hold, read-only.
+func (r *receiver) resumable() uint64 {
+	var total uint64
+	for _, it := range r.items {
+		e := r.look(it)
+		if !e.matched {
+			continue
+		}
+		for _, sf := range e.sc.Files {
+			bm := bitmap(sf.Done)
+			for i := uint64(0); i < NumChunks(sf.Size, r.chunk); i++ {
+				if bm.has(i) {
+					l, _ := ChunkLen(sf.Size, r.chunk, i)
+					total += uint64(l)
+				}
+			}
+		}
+	}
+	return total
+}
+
+func (r *receiver) prepare(it *ritem) error {
+	e := r.look(it)
+	sc, scExists, fi, exists, matched, entries := e.sc, e.scExists, e.fi, e.fi != nil, e.matched, e.entries
 
 	if !matched {
 		if exists {

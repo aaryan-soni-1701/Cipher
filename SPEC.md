@@ -18,33 +18,43 @@ Android or iOS, Wi-Fi Direct, Bluetooth, internet relay, accounts, cloud anythin
 ## v1 features (2-day scope)
 
 ### Connection
-- [ ] **Discovery:** each running instance advertises itself over mDNS
+- [x] **Discovery:** each running instance advertises itself over mDNS
       (`_cipher._udp`), with a random display name and port. It must not advertise
       hostname, username or OS.
-- [ ] **Manual connect:** enter `ip:port` plus a pairing code (fallback when mDNS is blocked).
-- [ ] **QR pairing:** the receiver shows a QR code with `cipher://<ip>:<port>?fp=<cert-fingerprint>&code=<code>`.
+- [x] **Manual connect:** enter `ip:port` plus a pairing code (fallback when mDNS is blocked).
+- [x] **QR pairing:** the receiver shows a QR code with `cipher://<ip>:<port>?fp=<cert-fingerprint>&key=<one-time key>`.
+      *(Changed from `code=`: the link carries a long one-time key, never the 6-digit code, so a
+      hand-typed code can't be relayed by a man in the middle to skip the number check.)*
 - [ ] Works on the same Wi-Fi **and** over one laptop's hotspot.
 
 ### Security
 - [x] **Ephemeral identity:** each app launch generates a fresh Ed25519 self-signed
       certificate. No long-term keys in v1.
 - [x] **Transport:** QUIC with TLS 1.3 (forward secrecy from ephemeral key exchange).
-- [ ] **Authentication, two paths:**
+- [x] **Authentication, two paths:**
   - *QR / code path:* the sender pins the receiver's certificate fingerprint from the QR code.
-  - *Discovery path:* after the TLS handshake, both sides derive a **Short Authentication
-    String (SAS)** from the TLS keying-material exporter and show it as **4 emojis**.
-    Both users confirm they match before anything is sent. A mismatch aborts.
-- [ ] **Pairing code:** a 6-digit one-time code, sent inside the encrypted channel, required
-      before the receiver will show an offer. Max 5 attempts, then the code rotates.
-- [ ] **Accept / reject:** the receiver sees the sender's name, file list and total size.
-      Nothing is written to disk before acceptance.
-- [ ] **Untrusted input:** sanitise every path (no `..`, absolute paths, drive letters or
+  - *Discovery and manual paths:* after the TLS handshake, both sides derive a **Short
+    Authentication String (SAS)** from the TLS keying-material exporter plus a commit-reveal
+    nonce exchange (so a man in the middle can't search for a match), and show it as a
+    **6-digit number** (`715 204`). Both users confirm they match before anything is sent.
+    A mismatch aborts. *(Changed from 4 emojis: digits look the same on every OS.)*
+- [x] **Pairing code:** a 6-digit one-time code, sent inside the encrypted channel, required
+      before the receiver will show an offer on the **manual** path. Max 5 attempts (counted
+      across all connections), then the code rotates; it also rotates after use and after
+      10 minutes. On the **discovery** path there's no code: the receiver's user confirming the
+      matching number authorises the sender. Pairing lasts for the app run, both directions.
+      *(The receiver remembers paired devices for its run; "both directions" needs one process
+      that both sends and receives, which is the stage 5 app. The CLI starts a fresh identity
+      per `send`.)*
+- [x] **Accept / reject:** the receiver sees the sender's name, file list and total size.
+      Nothing is written to disk before acceptance. *(One transfer at a time: a second sender
+      is told the receiver is busy.)*
+- [x] **Untrusted input:** sanitise every path (no `..`, absolute paths, drive letters or
       symlinks); cap message sizes; check that file sizes and chunk indices are in range;
       check free disk space before accepting.
-      *(Done so far: paths, symlinks (via `os.Root`), message sizes, sizes and chunk ranges.
-      Still to do in stage 4: the free-disk-space check.)*
+      *(Free space counts only the bytes still to receive, plus 1% and 1 MiB of headroom.)*
 - [ ] **Local UI hardening:** bind to 127.0.0.1, random token in the URL, `Host` header check.
-- [ ] **No logs** of file contents, keys or codes. No network calls outside the LAN.
+- [x] **No logs** of file contents, keys or codes. No network calls outside the LAN.
 
 ### Transfer
 - [x] Send **files and folders** (folder structure preserved).
@@ -67,7 +77,7 @@ Android or iOS, Wi-Fi Direct, Bluetooth, internet relay, accounts, cloud anythin
 - [ ] Drag and drop files or folders, or pick with a file dialog. This **stages** them; it
       doesn't send them.
 - [ ] **Swipe up to send** (the only way to send). See "Swipe-to-send" below.
-- [ ] Pairing screen: QR code, 6-digit code, 4-emoji SAS with Confirm / Abort
+- [ ] Pairing screen: QR code, 6-digit code, 6-digit number check with Confirm / Abort
 - [ ] Incoming offer dialog: accept / reject
 - [ ] Progress per file and overall, **live MB/s graph**, time remaining
 - [ ] Final result: verified ✓ / failed ✗ per file
@@ -95,7 +105,7 @@ Sending is a physical gesture: you flick the file up and away toward the other d
 - **After the swipe:** the card animates flying off the top toward the device bubble, then
   becomes a progress ring on that bubble with live MB/s. The receiver sees the file **drop in
   from the top** of their screen inside the accept/reject dialog.
-- **Security isn't bypassed:** swiping only creates the OFFER. Pairing, emoji SAS
+- **Security isn't bypassed:** swiping only creates the OFFER. Pairing, number (SAS)
   confirmation and the receiver's accept/reject still apply exactly as before.
 - **Accessibility:** keyboard equivalent, where focus on the card plus **↑ (Up arrow)** sends
   (arrow keys pick the device when there are several, Esc cancels). Honour
@@ -109,9 +119,11 @@ Sending is a physical gesture: you flick the file up and away toward the other d
 | Message | Direction | Purpose |
 |---|---|---|
 | `HELLO {name, version}` | both | identify, check version |
-| `PAIR {code}` | sender → receiver | prove knowledge of the pairing code |
+| `PAIR {method, code}` | sender → receiver | method `key` (link), `code` (typed), `sas` (discovery) or `paired` (earlier this run) |
 | `PAIR_OK` / `PAIR_FAIL {attemptsLeft}` | receiver → sender | result |
-| `SAS_CONFIRM {ok}` | both | user confirmed the emojis match |
+| `SAS_COMMIT {commit}` | sender → receiver | SHA-256 of the sender's secret nonce |
+| `SAS_NONCE {nonce}` | both | receiver's nonce, then the sender's (checked against the commit) |
+| `SAS_CONFIRM {ok}` | both | user confirmed the numbers match |
 | `OFFER {transferID, chunkSize, files:[{id, path, size, mtime}], dirs}` | sender → receiver | what will be sent |
 | `ACCEPT {transferID, resume:{fileID: bitmapBase64}}` / `REJECT` | receiver → sender | decision, plus chunks already held |
 | `FILE_DONE {fileID, blake3}` | sender → receiver | file finished, expected hash |
@@ -165,20 +177,26 @@ Build one stage at a time. **After each stage, stop.** The user tests it by hand
   ~0.39 s vs ~0.21 s for one 62.5 MiB file (~0.2 ms per file); 10,000 files in 3.5 s.
   5% packet loss + 2 ms delay: transfer completes and verifies.
 
-### Stage 4: Pairing and security (~3 h)
+### Stage 4: Pairing and security (~3 h) ✅ done (terminal; UI in stage 5)
 - mDNS discovery (random display name, nothing identifying).
-- Pairing code (6 digits, attempt limit), QR with cert fingerprint, emoji SAS from the TLS
+- Pairing code (6 digits, attempt limit), QR with cert fingerprint, 6-digit number check
+  (SAS) with commit-reveal from the TLS
   exporter, accept/reject flow.
 - Path sanitisation, size and range checks, free-disk check.
 - **You'll have:** two laptops that find each other and pair securely.
 - **Try it:** on two real laptops (same Wi-Fi, then over a hotspot): they discover each other,
-  emojis match, a wrong code is rejected.
+  the numbers match, a wrong code is rejected.
+- *Verified (cloud VM, localhost, CLI):* `--peer` (mDNS), `--link` and `--to/--code` all
+  transfer and verify; both screens show the same number; "no" on either side stops both
+  in ~0.5 s; 5 wrong codes rotate the code; a used link and a link with another fingerprint
+  are refused; a declined offer writes nothing; a second sender gets "busy". Not testable
+  here: two real laptops, Wi-Fi and hotspot.
 
 ### Stage 5: The app (UI) (~4 h)
 - Local web UI (embedded, 127.0.0.1, session token, `Host` check), opened automatically.
 - Device bubbles at the top, file staging card at the bottom, **swipe-up-to-send** with
   threshold/velocity/target logic and the Up-arrow fallback.
-- Pairing screen (QR, code, emojis), accept/reject dialog with drop-in animation.
+- Pairing screen (QR, code, number check), accept/reject dialog with drop-in animation.
 - Progress rings, live MB/s graph, time remaining, verified ✓ / failed ✗, dark mode.
 - **You'll have:** the full app.
 - **Try it:** the whole flow by hand on two laptops, with a mouse and a trackpad.
@@ -225,5 +243,6 @@ Build one stage at a time. **After each stage, stop.** The user tests it by hand
 - Multi-receiver broadcast
 - Cable mode (Thunderbolt / Ethernet auto-detect)
 - Benchmarks against LocalSend and Quick Share; bottleneck indicator (disk / CPU / network)
+- Scanning a QR code with a laptop webcam (v1 shows the QR and a copyable link)
 - Folders over ~10,000 files (v1 caps one OFFER at 1 MiB): paginated or streamed offers
 - Resume without re-reading already-verified files on the sender (cache hashes)

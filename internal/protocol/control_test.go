@@ -13,7 +13,10 @@ import (
 func allMessages() []Message {
 	return []Message{
 		Hello{Name: "laptop-a", Version: "1"},
-		Pair{Code: "123456"},
+		Pair{Method: PairCode, Code: "123456"},
+		Pair{Method: PairSAS},
+		SASCommit{Commit: make([]byte, 32)},
+		SASNonce{Nonce: []byte{1, 2, 3}},
 		PairOK{},
 		PairFail{AttemptsLeft: 3},
 		SASConfirm{OK: true},

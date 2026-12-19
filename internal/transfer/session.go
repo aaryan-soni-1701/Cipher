@@ -19,6 +19,7 @@ const (
 	codeDone      quic.ApplicationErrorCode = 0
 	codeError     quic.ApplicationErrorCode = 1
 	codeCancelled quic.ApplicationErrorCode = 2
+	codeBusy      quic.ApplicationErrorCode = 3
 )
 
 // lingerTimeout is how long the side that speaks last waits for the peer to
@@ -167,7 +168,7 @@ func (s *session) exchangeHello(name string, readFirst bool) (protocol.Hello, er
 		peer = h
 		return nil
 	}
-	write := func() error { return s.send(protocol.Hello{Name: name, Version: Version}) }
+	write := func() error { return peerErr(s.send(protocol.Hello{Name: name, Version: Version})) }
 	steps := []func() error{write, read}
 	if readFirst {
 		steps = []func() error{read, write}
@@ -180,11 +181,20 @@ func (s *session) exchangeHello(name string, readFirst bool) (protocol.Hello, er
 	return peer, nil
 }
 
+// Busy turns away a sender that connected while the receiver is in another
+// transfer. It only closes the connection, without reading anything from it.
+func Busy(conn *quic.Conn) {
+	conn.CloseWithError(codeBusy, "busy")
+}
+
 // peerErr turns "the peer closed the connection on us" into ErrCancelled
 // with the peer's (generic) reason, and leaves other errors alone.
 func peerErr(err error) error {
 	var ae *quic.ApplicationError
 	if errors.As(err, &ae) && ae.Remote {
+		if ae.ErrorCode == codeBusy {
+			return ErrBusy
+		}
 		return fmt.Errorf("%w: %s", ErrCancelled, ae.ErrorMessage)
 	}
 	var idle *quic.IdleTimeoutError
@@ -214,6 +224,12 @@ func reasonFor(err error) string {
 		return "rejected"
 	case errors.Is(err, ErrCancelled):
 		return "peer cancelled"
+	case errors.Is(err, ErrNotAuthorized):
+		return "pairing failed"
+	case errors.Is(err, ErrDeclined):
+		return "declined"
+	case errors.Is(err, ErrNoSpace):
+		return "not enough space"
 	}
 	return "transfer failed"
 }

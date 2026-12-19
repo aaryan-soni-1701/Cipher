@@ -42,7 +42,7 @@ internal/protocol/        message types and chunk framing (pure, well tested)
 internal/transport/       QUIC listener/dialer, ephemeral certs, stream helpers
 internal/transfer/        sender, receiver, chunking, resume state, hashing
 internal/discovery/       mDNS advertise and browse
-internal/pairing/         pairing codes, QR payload, emoji verification (SAS)
+internal/pairing/         pairing codes, QR payload, number verification (SAS)
 internal/ui/              local HTTP server, REST + SSE endpoints
 web/                      index.html, app.js, style.css (embedded)
 testdata/                 small fixtures only; large test files are generated at runtime

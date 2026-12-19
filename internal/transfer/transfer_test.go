@@ -123,7 +123,7 @@ type recvOut struct {
 func startReceive(t *testing.T, conn *quic.Conn, dir string) <-chan recvOut {
 	ch := make(chan recvOut, 1)
 	go func() {
-		r, err := Receive(testCtx(t), conn, dir, Options{Name: "receiver"})
+		r, err := Receive(testCtx(t), conn, dir, Options{Name: "receiver", Handshake: allowAll})
 		ch <- recvOut{r, err}
 	}()
 	return ch

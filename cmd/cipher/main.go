@@ -1,7 +1,8 @@
 // Command cipher shares files between two computers on the same local network.
 //
-//	cipher receive [--dir DIR] [--port N]
-//	cipher send --to IP:PORT --fp FINGERPRINT [--streams N] [--chunk-size 1M] FILE_OR_FOLDER...
+//	cipher receive [--dir DIR] [--port N] [--name NAME] [--qr]
+//	cipher send (--peer NAME | --link LINK | --to IP:PORT --code CODE) FILE_OR_FOLDER...
+//	cipher peers
 //
 // Terminal only for now; the UI arrives in stage 5. An interrupted transfer
 // resumes when the same send is run again.
@@ -17,12 +18,19 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
+	"github.com/aaryan-soni-1701/cipher/internal/discovery"
+	"github.com/aaryan-soni-1701/cipher/internal/pairing"
+	"github.com/aaryan-soni-1701/cipher/internal/protocol"
 	"github.com/aaryan-soni-1701/cipher/internal/transfer"
 	"github.com/aaryan-soni-1701/cipher/internal/transport"
+	"github.com/quic-go/quic-go"
 )
 
 // version is overwritten at build time by CI: -ldflags "-X main.version=...".
@@ -31,15 +39,27 @@ var version = "dev"
 const usage = `cipher: fast, private, offline file sharing on your local network
 
 Usage:
-  cipher receive [--dir DIR] [--port N] [--name NAME]
-  cipher send --to IP:PORT --fp FINGERPRINT [--streams N] [--chunk-size SIZE] FILE_OR_FOLDER...
+  cipher receive [--dir DIR] [--port N] [--name NAME] [--qr]
+  cipher peers   [--wait 3s]
+  cipher send --peer NAME            [options] FILE_OR_FOLDER...
+  cipher send --link 'cipher://...'  [options] FILE_OR_FOLDER...
+  cipher send --to IP:PORT --code 123456 [options] FILE_OR_FOLDER...
   cipher --version
 
-Start "receive" on one computer; it prints the exact "send" command to run on
-the other. If a transfer is interrupted, run both commands again: it resumes
-where it stopped. To start over instead, delete the ".part" and
-".cipher-resume" entries in the receiving folder.
+Send options: [--streams N] [--chunk-size SIZE] [--name NAME] [--wait 3s]
+
+Start "receive" on one computer and leave it running; it shows its name, a
+link and a 6-digit code. On the other computer, send to it by name (both
+screens then show a 6-digit number: check they match), by link (no check
+needed), or by address and code (plus the number check).
+
+If a transfer is interrupted, send again: it resumes where it stopped. To
+start over instead, delete the ".part" and ".cipher-resume" entries in the
+receiving folder.
 `
+
+// askTimeout is how long a question waits for the user before answering no.
+const askTimeout = 2 * time.Minute
 
 func main() {
 	if len(os.Args) < 2 {
@@ -56,6 +76,8 @@ func main() {
 		err = runReceive(ctx, os.Args[2:])
 	case "send":
 		err = runSend(ctx, os.Args[2:])
+	case "peers":
+		err = runPeers(ctx, os.Args[2:])
 	case "--version", "-version", "version":
 		fmt.Println("cipher", version)
 	case "-h", "--help", "help":
@@ -73,14 +95,34 @@ func main() {
 	}
 }
 
+// checkName validates a display name given with --name.
+func checkName(n string) error {
+	if n == "" || len(n) > 64 || !utf8.ValidString(n) {
+		return errors.New("--name must be 1 to 64 characters")
+	}
+	for _, r := range n {
+		if !unicode.IsPrint(r) {
+			return errors.New("--name must not contain control characters")
+		}
+	}
+	return nil
+}
+
 func runReceive(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("receive", flag.ExitOnError)
 	dir := fs.String("dir", ".", "folder to save received files in")
 	port := fs.Int("port", 0, "UDP port to listen on (0 = any free port)")
-	name := fs.String("name", "", "display name shown to the sender")
+	name := fs.String("name", pairing.RandomName(), "display name shown to senders")
+	showQR := fs.Bool("qr", false, "also show the link as a QR code")
 	fs.Parse(args)
 	if *port < 0 || *port > 65535 {
 		return errors.New("--port must be between 0 and 65535")
+	}
+	if err := checkName(*name); err != nil {
+		return err
+	}
+	if st, err := os.Stat(*dir); err != nil || !st.IsDir() {
+		return fmt.Errorf("--dir %s: not a folder", *dir)
 	}
 
 	id, err := transport.NewIdentity()
@@ -93,39 +135,147 @@ func runReceive(ctx context.Context, args []string) error {
 	}
 	defer ln.Close()
 	p := ln.Addr().(*net.UDPAddr).Port
+	ips := lanIPs()
 
-	fmt.Printf("Receiving into %s\n", *dir)
-	fmt.Printf("Fingerprint: %s\n\n", id.Fingerprint)
-	fmt.Println("On the other computer, run:")
-	for _, ip := range lanIPs() {
-		fmt.Printf("  cipher send --to %s --fp %s FILE_OR_FOLDER...\n", net.JoinHostPort(ip, strconv.Itoa(p)), id.Fingerprint)
+	var netIPs []net.IP
+	for _, ip := range ips {
+		netIPs = append(netIPs, net.ParseIP(ip))
 	}
-	fmt.Println("\nWaiting for a sender... (Ctrl-C to stop)")
-
-	conn, err := ln.Accept(ctx)
+	adv, err := discovery.Advertise(*name, p, netIPs)
 	if err != nil {
-		return err
+		fmt.Fprintf(os.Stderr, "Note: can't announce on the network (%v); use the link or code below.\n", err)
+	} else {
+		defer adv.Close()
 	}
-	ln.Close() // one transfer per run
-	fmt.Printf("Connected: %s\n", conn.RemoteAddr())
+
+	pr := newPrompter(os.Stdin, os.Stdout)
+	guard := pairing.NewGuard()
+	var printMu sync.Mutex
+	show := func() {
+		printMu.Lock()
+		defer printMu.Unlock()
+		printPairing(*name, ips, p, id.Fingerprint, guard, *showQR)
+	}
+	guard.OnChange = func() {
+		fmt.Println("\nThe link and code changed (they are single-use and expire after 10 minutes).")
+		show()
+	}
+	srv := pairing.NewServer(guard, func(ctx context.Context, peer, number string) bool {
+		fmt.Printf("\n%q wants to connect.\nNumber check: %s\n", peer, number)
+		return pr.ask(ctx, "Does the other computer show exactly this number?", askTimeout)
+	})
+
+	fmt.Printf("Receiving into %s as %q\n", *dir, *name)
+	show()
+	fmt.Println("Waiting for senders... (Ctrl-C to stop)")
+
+	// One transfer at a time: a sender that connects meanwhile gets "busy".
+	var busy atomic.Bool
+	var wg sync.WaitGroup
+	defer wg.Wait() // let a running transfer stop cleanly and keep its .part files
+	for {
+		conn, err := ln.Accept(ctx)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			return err
+		}
+		if !busy.CompareAndSwap(false, true) {
+			fmt.Println("\n(Another device tried to connect during a transfer and was told to wait.)")
+			go transfer.Busy(conn)
+			continue
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer busy.Store(false)
+			receiveOne(ctx, conn, *dir, *name, srv, pr)
+			if ctx.Err() == nil {
+				fmt.Println("\nWaiting for senders... (Ctrl-C to stop)")
+			}
+		}()
+	}
+}
+
+// printPairing shows the ways to reach this receiver. The code and key are
+// shown on screen on purpose (that is how they get to the other device);
+// they are never written to a log.
+func printPairing(name string, ips []string, port int, fp transport.Fingerprint, g *pairing.Guard, qr bool) {
+	fmt.Println("\nOn the other computer, run one of:")
+	fmt.Printf("  cipher send --peer %q FILES...   (then compare the 6-digit number)\n", name)
+	key, code := g.Key(), g.Code()
+	var first pairing.Link
+	for i, ip := range ips {
+		l := pairing.Link{Addr: net.JoinHostPort(ip, strconv.Itoa(port)), FP: fp, Key: key}
+		if i == 0 {
+			first = l
+		}
+		fmt.Printf("  cipher send --link '%s' FILES...\n", l)
+	}
+	for _, ip := range ips {
+		fmt.Printf("  cipher send --to %s --code %s FILES...\n", net.JoinHostPort(ip, strconv.Itoa(port)), code)
+	}
+	if qr {
+		if s, err := first.TerminalQR(); err == nil {
+			fmt.Print(s)
+		}
+	}
+	fmt.Println()
+}
+
+func receiveOne(ctx context.Context, conn *quic.Conn, dir, name string, srv *pairing.Server, pr *prompter) {
+	fmt.Printf("\nConnection from %s\n", conn.RemoteAddr())
+	handshake := func(ctx context.Context, c *transfer.Control) error {
+		if err := srv.Handshake(ctx, c); err != nil {
+			return err
+		}
+		fmt.Printf("Paired with %q ✓\n", c.Peer.Name)
+		return nil
+	}
+	decide := func(ctx context.Context, o transfer.OfferInfo) error {
+		fmt.Printf("%q wants to send %s (%s):\n", o.Peer, plural(o.Files, "file"), humanBytes(o.Size))
+		for i, it := range o.Items {
+			if i == 10 {
+				fmt.Printf("  ... and %d more\n", len(o.Items)-10)
+				break
+			}
+			fmt.Printf("  %q\n", it)
+		}
+		if o.Needed < o.Size {
+			fmt.Printf("(resuming: %s still to receive)\n", humanBytes(o.Needed))
+		}
+		if !pr.ask(ctx, "Accept?", askTimeout) {
+			return transfer.ErrDeclined
+		}
+		return nil
+	}
 
 	prog := newProgress()
-	res, err := transfer.Receive(ctx, conn, *dir, transfer.Options{Name: *name, OnProgress: prog.update})
+	res, err := transfer.Receive(ctx, conn, dir, transfer.Options{
+		Name: name, OnProgress: prog.update, Handshake: handshake, Decide: decide})
 	prog.stop()
 	printFailures(res)
 	if err != nil {
 		if res.ChunksSent+res.ChunksSkipped > 0 {
-			fmt.Fprintln(os.Stderr, "Partial data kept: run the same transfer again to resume.")
+			fmt.Fprintln(os.Stderr, "Partial data kept: send again to resume.")
 		}
-		return err
+		switch {
+		case errors.Is(err, context.Canceled):
+			fmt.Fprintln(os.Stderr, "Transfer stopped: cancelled")
+		case errors.Is(err, transfer.ErrNotAuthorized):
+			fmt.Fprintln(os.Stderr, "Connection refused:", err)
+		default:
+			fmt.Fprintln(os.Stderr, "Transfer failed:", err)
+		}
+		return
 	}
 	fmt.Printf("Received %s (%s) in %s, %s%s\n", plural(len(res.Files), "file"), humanBytes(res.Size),
 		res.Elapsed.Round(time.Millisecond), rate(res.BytesSent, res.Elapsed), resumeNote(res))
 	for _, it := range res.Items {
-		fmt.Printf("  saved %s\n", it)
+		fmt.Printf("  saved %q\n", it)
 	}
 	fmt.Println("All files verified ✓ (BLAKE3)")
-	return nil
 }
 
 // printFailures lists files that failed their integrity check.
@@ -147,39 +297,110 @@ func resumeNote(res transfer.Result) string {
 
 func runSend(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("send", flag.ExitOnError)
-	to := fs.String("to", "", "receiver address, IP:PORT (printed by cipher receive)")
-	fpHex := fs.String("fp", "", "receiver fingerprint (printed by cipher receive)")
+	peer := fs.String("peer", "", "receiver's name, as shown by cipher receive or cipher peers")
+	link := fs.String("link", "", "receiver's link (cipher://...), as shown by cipher receive")
+	to := fs.String("to", "", "receiver address, IP:PORT (use with --code)")
+	code := fs.String("code", "", "receiver's 6-digit code (use with --to)")
+	wait := fs.Duration("wait", 3*time.Second, "how long to look for --peer on the network")
 	streams := fs.Int("streams", transfer.DefaultStreams, "parallel data streams (1-16)")
 	chunk := fs.String("chunk-size", "1M", "chunk size, e.g. 256K, 1M, 4M")
-	name := fs.String("name", "", "display name shown to the receiver")
+	name := fs.String("name", pairing.RandomName(), "display name shown to the receiver")
 	fs.Parse(args)
-	if *to == "" || *fpHex == "" || fs.NArg() == 0 {
-		return errors.New("usage: cipher send --to IP:PORT --fp FINGERPRINT FILE_OR_FOLDER...")
+	if err := checkSendFlags(*peer, *link, *to, *code); err != nil {
+		return err
 	}
-	fp, err := transport.ParseFingerprint(*fpHex)
-	if err != nil {
+	if fs.NArg() == 0 {
+		return errors.New("nothing to send: list files or folders after the options")
+	}
+	if err := checkName(*name); err != nil {
 		return err
 	}
 	chunkSize, err := parseSize(*chunk)
 	if err != nil {
 		return err
 	}
-
 	id, err := transport.NewIdentity()
 	if err != nil {
 		return err
 	}
-	dctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	conn, err := transport.Dial(dctx, *to, id, fp)
-	cancel()
-	if err != nil {
-		return err
-	}
-	fmt.Printf("Connected to %s (fingerprint verified)\n", *to)
 
+	pr := newPrompter(os.Stdin, os.Stdout)
+	confirm := func(ctx context.Context, peer, number string) bool {
+		fmt.Printf("Number check: %s\n", number)
+		return pr.ask(ctx, fmt.Sprintf("Does %q show exactly this number?", peer), askTimeout)
+	}
+	dial := func(addr string, pin transport.Fingerprint) (*quic.Conn, error) {
+		dctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		if pin.IsZero() {
+			return transport.DialForSAS(dctx, addr, id)
+		}
+		return transport.Dial(dctx, addr, id, pin)
+	}
+
+	var (
+		conn   *quic.Conn
+		client pairing.Client
+		target string
+	)
+	switch {
+	case *link != "":
+		l, err := pairing.ParseLink(*link)
+		if err != nil {
+			return err
+		}
+		target = l.Addr
+		client = pairing.Client{Method: protocol.PairKey, Secret: l.Key, Pinned: l.FP}
+		conn, err = dial(l.Addr, l.FP)
+		if errors.Is(err, transport.ErrFingerprintMismatch) {
+			return errors.New("the device at that address is not the one in the link " +
+				"(it may have restarted: use its new link)")
+		}
+		if err != nil {
+			return err
+		}
+	case *to != "":
+		target = *to
+		client = pairing.Client{Method: protocol.PairCode, Secret: *code, Confirm: confirm}
+		if conn, err = dial(*to, transport.Fingerprint{}); err != nil {
+			return err
+		}
+	default:
+		fmt.Printf("Looking for %q...\n", *peer)
+		found, err := discovery.Browse(ctx, *wait, "")
+		if err != nil {
+			return err
+		}
+		pk, err := pickPeer(found, *peer)
+		if err != nil {
+			return err
+		}
+		target = pk.Addr
+		client = pairing.Client{Method: protocol.PairSAS, Confirm: confirm}
+		if conn, err = dial(pk.Addr, transport.Fingerprint{}); err != nil {
+			return err
+		}
+	}
+	fmt.Printf("Connected to %s\n", target)
+
+	handshake := func(ctx context.Context, c *transfer.Control) error {
+		if client.Method != protocol.PairKey {
+			fmt.Printf("Pairing with %q: waiting for both of you to check the number...\n", c.Peer.Name)
+		}
+		if err := client.Handshake(ctx, c); err != nil {
+			var wc *pairing.WrongCodeError
+			if client.Method == protocol.PairKey && errors.As(err, &wc) {
+				return errors.New("this link has already been used or has expired; " +
+					"use the new link shown by cipher receive")
+			}
+			return err
+		}
+		fmt.Printf("Paired with %q ✓  Waiting for them to accept...\n", c.Peer.Name)
+		return nil
+	}
 	prog := newProgress()
 	res, err := transfer.Send(ctx, conn, fs.Args(), transfer.Options{
-		ChunkSize: chunkSize, Streams: *streams, Name: *name, OnProgress: prog.update})
+		ChunkSize: chunkSize, Streams: *streams, Name: *name, OnProgress: prog.update, Handshake: handshake})
 	prog.stop()
 	for _, sk := range res.Skipped {
 		fmt.Fprintf(os.Stderr, "  skipped %s: %s\n", sk.Path, sk.Reason)
@@ -192,6 +413,81 @@ func runSend(ctx context.Context, args []string) error {
 		humanBytes(res.Size), res.Elapsed.Round(time.Millisecond), rate(res.BytesSent, res.Elapsed),
 		*streams, humanBytes(uint64(chunkSize)), resumeNote(res))
 	fmt.Println("All files verified by the receiver ✓ (BLAKE3)")
+	return nil
+}
+
+// checkSendFlags makes sure exactly one way of finding the receiver is used.
+func checkSendFlags(peer, link, to, code string) error {
+	n := 0
+	for _, v := range []string{peer, link, to} {
+		if v != "" {
+			n++
+		}
+	}
+	switch {
+	case n != 1:
+		return errors.New("choose one of --peer NAME, --link LINK, or --to IP:PORT --code CODE")
+	case to != "" && code == "":
+		return errors.New("--to needs --code (the 6-digit code shown by cipher receive)")
+	case to == "" && code != "":
+		return errors.New("--code goes with --to")
+	}
+	if to != "" {
+		host, port, err := net.SplitHostPort(to)
+		if err != nil || net.ParseIP(host) == nil {
+			return fmt.Errorf("--to %q: want IP:PORT, e.g. 192.168.1.23:52987", to)
+		}
+		if p, err := strconv.Atoi(port); err != nil || p < 1 || p > 65535 {
+			return fmt.Errorf("--to %q: bad port", to)
+		}
+		if len(code) != 6 || strings.Trim(code, "0123456789") != "" {
+			return errors.New("--code must be the 6 digits shown by cipher receive")
+		}
+	}
+	return nil
+}
+
+// pickPeer finds the one discovered device called name (ignoring case).
+func pickPeer(peers []discovery.Peer, name string) (discovery.Peer, error) {
+	var match []discovery.Peer
+	for _, p := range peers {
+		if strings.EqualFold(p.Name, name) {
+			match = append(match, p)
+		}
+	}
+	switch len(match) {
+	case 1:
+		return match[0], nil
+	case 0:
+		if len(peers) == 0 {
+			return discovery.Peer{}, fmt.Errorf("no Cipher devices found on this network; " +
+				"check both are on the same Wi-Fi, or use --link or --to")
+		}
+		var names []string
+		for _, p := range peers {
+			names = append(names, strconv.Quote(p.Name))
+		}
+		return discovery.Peer{}, fmt.Errorf("no device called %q; found: %s", name, strings.Join(names, ", "))
+	}
+	return discovery.Peer{}, fmt.Errorf("%d devices are called %q; use --link or --to instead", len(match), name)
+}
+
+func runPeers(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("peers", flag.ExitOnError)
+	wait := fs.Duration("wait", 3*time.Second, "how long to listen for answers")
+	fs.Parse(args)
+	fmt.Println("Looking for Cipher devices on this network...")
+	peers, err := discovery.Browse(ctx, *wait, "")
+	if err != nil {
+		return err
+	}
+	if len(peers) == 0 {
+		fmt.Println("None found. Is cipher receive running on the other computer, on the same network?")
+		return nil
+	}
+	for _, p := range peers {
+		fmt.Printf("  %-24q %s\n", p.Name, p.Addr)
+	}
 	return nil
 }
 

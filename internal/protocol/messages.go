@@ -14,6 +14,8 @@ const (
 	TypePair       MsgType = "PAIR"
 	TypePairOK     MsgType = "PAIR_OK"
 	TypePairFail   MsgType = "PAIR_FAIL"
+	TypeSASCommit  MsgType = "SAS_COMMIT"
+	TypeSASNonce   MsgType = "SAS_NONCE"
 	TypeSASConfirm MsgType = "SAS_CONFIRM"
 	TypeOffer      MsgType = "OFFER"
 	TypeAccept     MsgType = "ACCEPT"
@@ -36,9 +38,19 @@ type Hello struct {
 	Version string `json:"version"`
 }
 
-// Pair proves knowledge of the receiver's pairing code. Sender → receiver.
+// Pairing methods, chosen by the sender.
+const (
+	PairKey    = "key"    // one-time key from the receiver's link/QR; fingerprint pinned, no number check
+	PairCode   = "code"   // 6-digit code typed by hand; number check follows
+	PairSAS    = "sas"    // found by discovery; number check only, the receiver's user confirms
+	PairPaired = "paired" // already paired earlier in this run (certificate remembered)
+)
+
+// Pair starts pairing. Code carries the key or the code, depending on Method.
+// Sender → receiver.
 type Pair struct {
-	Code string `json:"code"`
+	Method string `json:"method"`
+	Code   string `json:"code,omitempty"`
 }
 
 // PairOK tells the sender the pairing code was correct.
@@ -49,7 +61,19 @@ type PairFail struct {
 	AttemptsLeft int `json:"attemptsLeft"`
 }
 
-// SASConfirm reports whether the local user confirmed the emoji SAS matched.
+// SASCommit is the sender's commitment, SHA-256 of its secret nonce, sent
+// before it sees the receiver's nonce. Sender → receiver.
+type SASCommit struct {
+	Commit []byte `json:"commit"`
+}
+
+// SASNonce reveals a 32-byte random nonce: first the receiver's, then the
+// sender's (which must match its commitment). Both directions.
+type SASNonce struct {
+	Nonce []byte `json:"nonce"`
+}
+
+// SASConfirm reports whether the local user confirmed the numbers matched.
 type SASConfirm struct {
 	OK bool `json:"ok"`
 }
@@ -111,6 +135,8 @@ func (Hello) Type() MsgType      { return TypeHello }
 func (Pair) Type() MsgType       { return TypePair }
 func (PairOK) Type() MsgType     { return TypePairOK }
 func (PairFail) Type() MsgType   { return TypePairFail }
+func (SASCommit) Type() MsgType  { return TypeSASCommit }
+func (SASNonce) Type() MsgType   { return TypeSASNonce }
 func (SASConfirm) Type() MsgType { return TypeSASConfirm }
 func (Offer) Type() MsgType      { return TypeOffer }
 func (Accept) Type() MsgType     { return TypeAccept }
@@ -126,6 +152,8 @@ var decoders = map[MsgType]func([]byte) (Message, error){
 	TypePair:       decodeAs[Pair],
 	TypePairOK:     decodeAs[PairOK],
 	TypePairFail:   decodeAs[PairFail],
+	TypeSASCommit:  decodeAs[SASCommit],
+	TypeSASNonce:   decodeAs[SASNonce],
 	TypeSASConfirm: decodeAs[SASConfirm],
 	TypeOffer:      decodeAs[Offer],
 	TypeAccept:     decodeAs[Accept],

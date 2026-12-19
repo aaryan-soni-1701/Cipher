@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"strings"
 	"testing"
 	"time"
 )
@@ -47,15 +46,16 @@ func TestRate(t *testing.T) {
 
 // Bad arguments must be rejected before any network activity.
 func TestRunSendRejectsBadArgs(t *testing.T) {
-	fp := strings.Repeat("ab", 32)
+	to := []string{"--to", "127.0.0.1:1", "--code", "123456"}
+	with := func(extra ...string) []string { return append(append([]string{}, to...), extra...) }
 	cases := map[string][]string{
 		"no args":         {},
-		"missing file":    {"--to", "127.0.0.1:1", "--fp", fp},
-		"missing fp":      {"--to", "127.0.0.1:1", "file"},
-		"short fp":        {"--to", "127.0.0.1:1", "--fp", "abcd", "file"},
-		"non-hex fp":      {"--to", "127.0.0.1:1", "--fp", strings.Repeat("zz", 32), "file"},
-		"bad chunk size":  {"--to", "127.0.0.1:1", "--fp", fp, "--chunk-size", "8M", "file"},
-		"zero chunk size": {"--to", "127.0.0.1:1", "--fp", fp, "--chunk-size", "0", "file"},
+		"missing file":    with(),
+		"missing code":    {"--to", "127.0.0.1:1", "file"},
+		"bad link":        {"--link", "https://example.com", "file"},
+		"bad chunk size":  with("--chunk-size", "8M", "file"),
+		"zero chunk size": with("--chunk-size", "0", "file"),
+		"bad name":        with("--name", "", "file"),
 	}
 	for name, args := range cases {
 		t.Run(name, func(t *testing.T) {

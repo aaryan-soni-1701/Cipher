@@ -253,7 +253,7 @@ func TestResumeAfterReceiverCancel(t *testing.T) {
 	defer cancel()
 	recvCh := make(chan recvOut, 1)
 	go func() {
-		r, err := Receive(rctx, rc, dst, Options{OnProgress: func(done, total uint64) {
+		r, err := Receive(rctx, rc, dst, Options{Handshake: allowAll, OnProgress: func(done, total uint64) {
 			if done > total/2 {
 				cancel()
 			}

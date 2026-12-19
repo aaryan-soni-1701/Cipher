@@ -1,6 +1,7 @@
 package transport
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/tls"
@@ -221,5 +222,41 @@ func TestDialWrongALPN(t *testing.T) {
 	if err == nil {
 		c.CloseWithError(0, "")
 		t.Fatal("handshake succeeded with wrong ALPN")
+	}
+}
+
+// The number check (SAS) is derived from the TLS keying-material exporter:
+// both ends of one connection must get the same bytes, and a different
+// connection must get different ones.
+func TestExporterMatchesAcrossConnection(t *testing.T) {
+	server, client := mustIdentity(t), mustIdentity(t)
+	addr, conns := startEchoServer(t, server)
+	export := func(c *quic.Conn) []byte {
+		st := c.ConnectionState().TLS
+		b, err := st.ExportKeyingMaterial("EXPORTER-cipher-test", nil, 32)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	c1, err := DialForSAS(ctxTimeout(t, 5*time.Second), addr, client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c1.CloseWithError(0, "")
+	s1 := <-conns
+	if !bytes.Equal(export(c1), export(s1)) {
+		t.Fatal("exporter differs between the two ends")
+	}
+	c2, err := Dial(ctxTimeout(t, 5*time.Second), addr, client, server.Fingerprint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c2.CloseWithError(0, "")
+	if bytes.Equal(export(c1), export(c2)) {
+		t.Fatal("two connections share exporter output")
+	}
+	if fp, err := PeerFingerprint(c1); err != nil || fp != server.Fingerprint {
+		t.Fatalf("unpinned dial: peer %v, %v", fp, err)
 	}
 }

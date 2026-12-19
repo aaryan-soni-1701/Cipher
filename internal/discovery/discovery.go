@@ -1,0 +1,174 @@
+// Package discovery finds other Cipher devices on the local network with
+// mDNS/DNS-SD (service "_cipher._udp"). An advertisement carries only a
+// random per-launch ID, the random display name and the port: never the
+// computer's host name, the user name or the OS.
+//
+// What discovery finds is not trusted: anyone on the network can advertise
+// any name. Pairing (the number check) authenticates the device.
+package discovery
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/hashicorp/mdns"
+)
+
+// Service is the DNS-SD service type Cipher advertises.
+const Service = "_cipher._udp"
+
+const (
+	domain      = "local."
+	txtVersion  = "1"
+	maxNameLen  = 64
+	maxPeers    = 64 // ignore floods of fake advertisements beyond this
+	entryBuffer = 32
+)
+
+// quiet discards the mdns library's logging (it would otherwise print to
+// stderr).
+var quiet = log.New(io.Discard, "", 0)
+
+// Peer is a Cipher device found on the network.
+type Peer struct {
+	ID   string // random per launch
+	Name string // display name, e.g. "Blue Otter" (unverified)
+	Addr string // ip:port to dial
+}
+
+// Advertiser announces this device until Close.
+type Advertiser struct {
+	id     string
+	server *mdns.Server
+}
+
+// Advertise announces name on port at ips (this machine's LAN addresses).
+func Advertise(name string, port int, ips []net.IP) (*Advertiser, error) {
+	idb := make([]byte, 8)
+	if _, err := rand.Read(idb); err != nil {
+		return nil, err
+	}
+	id := hex.EncodeToString(idb)
+	svc, err := newService(name, id, port, ips)
+	if err != nil {
+		return nil, err
+	}
+	server, err := mdns.NewServer(&mdns.Config{Zone: svc, Logger: quiet})
+	if err != nil {
+		return nil, fmt.Errorf("discovery: starting mDNS: %w", err)
+	}
+	return &Advertiser{id: id, server: server}, nil
+}
+
+// newService builds the advertisement. Every field is set explicitly: left
+// empty, the mdns library would fill in the computer's real host name.
+func newService(name, id string, port int, ips []net.IP) (*mdns.MDNSService, error) {
+	if len(ips) == 0 {
+		return nil, errors.New("discovery: no network address to advertise")
+	}
+	if !validName(name) {
+		return nil, fmt.Errorf("discovery: bad display name %q", name)
+	}
+	instance := "cipher-" + id
+	host := instance + "." + domain
+	txt := []string{"v=" + txtVersion, "id=" + id, "name=" + name}
+	return mdns.NewMDNSService(instance, Service, domain, host, port, ips, txt)
+}
+
+// ID is this device's random ID (Browse uses it to skip ourselves).
+func (a *Advertiser) ID() string { return a.id }
+
+// Close stops announcing.
+func (a *Advertiser) Close() error { return a.server.Shutdown() }
+
+var idRE = regexp.MustCompile(`^[0-9a-f]{16}$`)
+
+func validName(n string) bool {
+	if n == "" || len(n) > maxNameLen || !utf8.ValidString(n) {
+		return false
+	}
+	for _, r := range n {
+		if !unicode.IsPrint(r) {
+			return false
+		}
+	}
+	return true
+}
+
+// parseTXT checks a peer's TXT record (untrusted) and extracts its ID and name.
+func parseTXT(fields []string) (id, name string, ok bool) {
+	var v string
+	for _, f := range fields {
+		k, val, _ := strings.Cut(f, "=")
+		switch k {
+		case "v":
+			v = val
+		case "id":
+			id = val
+		case "name":
+			name = val
+		}
+	}
+	if v != txtVersion || !idRE.MatchString(id) || !validName(name) {
+		return "", "", false
+	}
+	return id, name, true
+}
+
+// Browse lists Cipher devices that answer within wait, skipping selfID.
+func Browse(ctx context.Context, wait time.Duration, selfID string) ([]Peer, error) {
+	entries := make(chan *mdns.ServiceEntry, entryBuffer)
+	var (
+		mu    sync.Mutex
+		peers []Peer
+		seen  = map[string]bool{}
+	)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for e := range entries {
+			id, name, ok := parseTXT(e.InfoFields)
+			if !ok || id == selfID || seen[id] || e.Port < 1 || e.Port > 65535 {
+				continue
+			}
+			var ip net.IP
+			switch {
+			case e.AddrV4 != nil:
+				ip = e.AddrV4
+			case e.AddrV6IPAddr != nil && e.AddrV6IPAddr.Zone == "":
+				ip = e.AddrV6IPAddr.IP
+			default:
+				continue
+			}
+			mu.Lock()
+			if len(peers) < maxPeers {
+				seen[id] = true
+				peers = append(peers, Peer{ID: id, Name: name, Addr: net.JoinHostPort(ip.String(), fmt.Sprint(e.Port))})
+			}
+			mu.Unlock()
+		}
+	}()
+	qctx, cancel := context.WithTimeout(ctx, wait)
+	defer cancel()
+	err := mdns.QueryContext(qctx, &mdns.QueryParam{
+		Service: Service, Domain: "local", Timeout: wait, Entries: entries, Logger: quiet,
+	})
+	close(entries)
+	<-done
+	if err != nil && len(peers) == 0 {
+		return nil, fmt.Errorf("discovery: %w", err)
+	}
+	return peers, nil
+}

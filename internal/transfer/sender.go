@@ -81,8 +81,14 @@ func Send(ctx context.Context, conn *quic.Conn, paths []string, o Options) (Resu
 	if s.ctl, err = conn.OpenStreamSync(s.ctx); err != nil {
 		return res, s.fail(peerErr(err))
 	}
-	if _, err := s.exchangeHello(o.Name, false); err != nil {
+	peer, err := s.exchangeHello(o.Name, false)
+	if err != nil {
 		return res, s.fail(err)
+	}
+	if o.Handshake != nil {
+		if err := o.Handshake(s.ctx, &Control{Conn: conn, Peer: peer, s: s}); err != nil {
+			return res, s.fail(err)
+		}
 	}
 	if err := s.send(offer); err != nil {
 		if errors.Is(err, protocol.ErrTooLarge) {

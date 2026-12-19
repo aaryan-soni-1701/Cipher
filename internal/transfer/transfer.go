@@ -4,9 +4,14 @@
 package transfer
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"time"
+
+	"github.com/quic-go/quic-go"
+
+	"github.com/aaryan-soni-1701/cipher/internal/protocol"
 )
 
 // Limits the receiver enforces on what a sender may ask for.
@@ -40,6 +45,14 @@ var (
 	ErrCancelled    = errors.New("transfer: cancelled by peer")
 	ErrProtocol     = errors.New("transfer: protocol violation")
 	ErrConnLost     = errors.New("transfer: connection lost")
+	// ErrNotAuthorized: pairing failed (wrong code, numbers didn't match...).
+	ErrNotAuthorized = errors.New("transfer: pairing failed")
+	// ErrDeclined: the receiving user said no.
+	ErrDeclined = errors.New("transfer: offer declined")
+	// ErrNoSpace: the offer doesn't fit on the receiver's disk.
+	ErrNoSpace = errors.New("transfer: not enough disk space")
+	// ErrBusy: the receiver is in another transfer; try again when it finishes.
+	ErrBusy = errors.New("transfer: the receiver is busy with another transfer")
 )
 
 // Options configures one transfer. The zero value means defaults.
@@ -51,6 +64,47 @@ type Options struct {
 	// It is called from several goroutines at once, so it must be safe for
 	// concurrent use.
 	OnProgress func(done, total uint64)
+
+	// Handshake runs on the control stream after HELLO and before the offer:
+	// this is where pairing happens (see package pairing). Required on the
+	// receiver, so nothing is ever accepted from an unauthenticated sender.
+	Handshake func(ctx context.Context, c *Control) error
+
+	// Decide, on the receiver, shows the offer to the user once it has been
+	// validated and fits on disk. Return nil to accept; any error declines.
+	// Nil accepts automatically.
+	Decide func(ctx context.Context, o OfferInfo) error
+}
+
+// OfferInfo is what the receiving user sees before accepting.
+type OfferInfo struct {
+	Peer   string   // sender's display name (from HELLO)
+	Items  []string // top-level files and folders
+	Files  int
+	Size   uint64 // total bytes offered
+	Needed uint64 // bytes still to receive (less if resuming)
+}
+
+// Control gives a Handshake access to the control stream.
+type Control struct {
+	Conn *quic.Conn
+	Peer protocol.Hello // the peer's HELLO
+	s    *session
+}
+
+// Send writes one control message.
+func (c *Control) Send(m protocol.Message) error { return peerErr(c.s.send(m)) }
+
+// Recv reads one control message. A CANCEL from the peer becomes an error.
+func (c *Control) Recv() (protocol.Message, error) {
+	m, err := protocol.ReadMessage(c.s.ctl)
+	if err != nil {
+		return nil, peerErr(err)
+	}
+	if cm, ok := m.(protocol.Cancel); ok {
+		return nil, fmt.Errorf("%w: %s", ErrCancelled, cm.Reason)
+	}
+	return m, nil
 }
 
 func (o Options) withDefaults() (Options, error) {

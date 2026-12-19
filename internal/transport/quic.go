@@ -136,6 +136,27 @@ func Dial(ctx context.Context, addr string, id *Identity, expected Fingerprint) 
 	return c, nil
 }
 
+// DialForSAS connects to addr WITHOUT pinning the peer's certificate, for
+// the discovery and manual paths where no fingerprint is known yet. The
+// connection is encrypted but not authenticated: a man in the middle is
+// possible until both users have compared the number check (SAS) derived
+// from it. The caller MUST run that check (package pairing does) before
+// trusting the peer or sending anything secret.
+func DialForSAS(ctx context.Context, addr string, id *Identity) (*quic.Conn, error) {
+	tc := baseTLSConfig(id)
+	tc.ServerName = "cipher"
+	tc.InsecureSkipVerify = true // authenticated by the SAS instead; see above
+	tc.VerifyConnection = func(cs tls.ConnectionState) error {
+		_, err := checkPeerCert(cs)
+		return err
+	}
+	c, err := quic.DialAddr(ctx, addr, tc, quicConfig())
+	if err != nil {
+		return nil, fmt.Errorf("transport: dial %s: %w", addr, err)
+	}
+	return c, nil
+}
+
 // PeerFingerprint returns the fingerprint of the certificate the peer presented.
 func PeerFingerprint(c *quic.Conn) (Fingerprint, error) {
 	return checkPeerCert(c.ConnectionState().TLS)
