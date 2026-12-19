@@ -10,6 +10,11 @@ screens show the same 6-digit number; then you **swipe the file up** toward the 
 computer. The other person accepts, and the file goes straight across the local network,
 checked for integrity on arrival.
 
+> **Made by Claude.** Cipher's code, tests, benchmark scripts, demo and this README were
+> written by Claude, Anthropic's AI model, working in [Claude Code](https://claude.com/claude-code).
+> The repository owner wrote the brief and the rules, made the design decisions and reviewed
+> every stage. See [How it was built](#how-it-was-built).
+
 ## Features (v1)
 
 - **Finds the other computer by itself** on the same Wi-Fi or hotspot (mDNS), showing only a
@@ -29,8 +34,9 @@ checked for integrity on arrival.
 ## Install and run
 
 Download the file for your computer from the
-[latest CI run](https://github.com/aaryan-soni-1701/Cipher/actions) (the **Artifacts** section)
-or from a release:
+[Releases page](https://github.com/aaryan-soni-1701/Cipher/releases) (each release lists a
+`SHA256SUMS` file to check the download against), or, for the newest code, from the
+[latest CI run](https://github.com/aaryan-soni-1701/Cipher/actions) (the **Artifacts** section):
 
 | Computer | File |
 |---|---|
@@ -174,6 +180,35 @@ deduplication, text and clipboard sharing, sending to several devices at once, c
 bottleneck indicator, webcam QR scanning, larger folders, and dropping files without the
 staging copy. See [SPEC.md](SPEC.md).
 
+## How it was built
+
+Cipher was built by **Claude** (Anthropic's AI model) in Claude Code on the web, in six stages,
+each a pull request:
+
+1. **Foundation:** protocol messages and chunk frames, QUIC/TLS transport, CI.
+2. **Core transfer:** one file over parallel streams, BLAKE3 check.
+3. **Reliability:** resume, folders, many small files, cancel, fault injection.
+4. **Pairing and security:** discovery, the 6-digit number check, links and codes.
+5. **The app:** the local web page with swipe-to-send.
+6. **Finish and ship:** benchmark, security review, this README, release builds.
+
+How the work was done:
+
+- **Human in charge.** The repository owner wrote the brief ([CLAUDE.md](CLAUDE.md)) and the
+  spec ([SPEC.md](SPEC.md)), set hard rules (no internet, never weaken security, no
+  hand-rolled cryptography, treat the other computer as untrusted), approved a written plan
+  before each stage, and made the design decisions (for example a 6-digit number instead of
+  emojis, and native file dialogs instead of copying files).
+- **Tests first** for the protocol, transfer and pairing code: each test was shown failing
+  before the code that makes it pass. Every stage ends with gofmt, `go vet`, the race detector
+  and a real transfer between two instances with matching hashes.
+- **An independent security review** by a separate Claude agent that hadn't written the code
+  and acted as an attacker. Its findings were fixed test-first, and its own attack tests were
+  run again to confirm they no longer work.
+- **Honest about limits.** Everything was run in a cloud Linux VM, with two laptops simulated
+  as separate network stacks. It hasn't yet been tried on two real laptops, or with the real
+  macOS and Windows file dialogs (see [Known limitations](#known-limitations)).
+
 ## Development
 
 ```
@@ -183,7 +218,11 @@ go vet ./...
 gofmt -l .                       # prints nothing
 node --test 'web/*.test.mjs'     # swipe-gesture logic
 scripts/bench.sh                 # throughput benchmark (Linux)
+scripts/release.sh v1.0.0        # the four release binaries and SHA256SUMS, in dist/
 ```
+
+Publishing a release on GitHub runs `.github/workflows/release.yml`, which tests, builds the
+binaries for that release's tag and attaches them.
 
 Layout: `cmd/cipher` (entry point), `internal/protocol` (messages and chunk frames),
 `internal/transport` (QUIC and certificates), `internal/transfer` (sending, receiving,
