@@ -2,6 +2,8 @@ module github.com/aaryan-soni-1701/cipher
 
 go 1.26.0
 
+toolchain go1.27.5
+
 require github.com/quic-go/quic-go v0.66.0
 
 require (

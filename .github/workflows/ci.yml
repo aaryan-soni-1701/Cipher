@@ -20,6 +20,8 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
+      - name: go version
+        run: go version
       - name: gofmt
         if: runner.os == 'Linux'
         run: |
