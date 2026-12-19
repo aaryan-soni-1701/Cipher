@@ -25,6 +25,10 @@ const (
 // close, so its final message isn't dropped by an immediate close.
 const lingerTimeout = 5 * time.Second
 
+// cancelGrace is how long a failing side waits for the peer to react to its
+// CANCEL before closing the connection itself.
+const cancelGrace = 500 * time.Millisecond
+
 // session holds what both sides share while a transfer runs: the connection,
 // the control stream and a "first error wins" shutdown.
 //
@@ -59,21 +63,35 @@ func (s *session) send(m protocol.Message) error {
 	return protocol.WriteMessage(s.ctl, m)
 }
 
-// fail ends the session with err (only the first call counts): it tells the
-// peer why, in generic words, closes the connection and returns the first error.
+// fail ends the session with err (only the first call counts): it stops our
+// goroutines, tells the peer why (in generic words), closes the connection
+// and returns the first error.
+//
+// The reason goes in a CANCEL on the control stream, and we wait briefly for
+// the peer to close before closing ourselves. A QUIC CONNECTION_CLOSE alone
+// is sent once and never retransmitted; if it is lost (e.g. the peer's socket
+// buffer is full of data), the peer only notices at the idle timeout. Stream
+// data is retransmitted, so CANCEL gets through.
 func (s *session) fail(err error) error {
 	s.once.Do(func() {
 		s.err = err
+		s.cancel()
 		reason := reasonFor(err)
 		if s.ctl != nil {
-			_ = s.send(protocol.Cancel{Reason: reason})
+			// The deadline also unblocks any write stuck on a dead peer.
+			s.ctl.SetWriteDeadline(time.Now().Add(cancelGrace))
+			if s.send(protocol.Cancel{Reason: reason}) == nil {
+				select {
+				case <-s.conn.Context().Done():
+				case <-time.After(cancelGrace):
+				}
+			}
 		}
 		code := codeError
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			code = codeCancelled
 		}
 		s.conn.CloseWithError(code, reason)
-		s.cancel()
 	})
 	return s.err
 }

@@ -55,11 +55,14 @@ type SASConfirm struct {
 }
 
 // FileEntry describes one file in an offer. Path is relative and uses "/" as
-// the separator; it must be sanitised by the receiver before use.
+// the separator; it must be sanitised by the receiver before use. MTime (Unix
+// nanoseconds) lets the receiver tell whether a partial file it holds is the
+// same file, so it can resume.
 type FileEntry struct {
-	ID   uint32 `json:"id"`
-	Path string `json:"path"`
-	Size uint64 `json:"size"`
+	ID    uint32 `json:"id"`
+	Path  string `json:"path"`
+	Size  uint64 `json:"size"`
+	MTime int64  `json:"mtime"`
 }
 
 // Offer lists what the sender wants to send. Sender → receiver.
@@ -67,6 +70,7 @@ type Offer struct {
 	TransferID string      `json:"transferID"`
 	ChunkSize  uint32      `json:"chunkSize"`
 	Files      []FileEntry `json:"files"`
+	Dirs       []string    `json:"dirs,omitempty"` // folders to create, so empty ones survive
 }
 
 // Accept accepts an offer. Resume maps fileID to a bitmap of chunks the

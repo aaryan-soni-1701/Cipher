@@ -15,8 +15,17 @@ const (
 	MaxChunkSize     = 4 << 20
 	DefaultStreams   = 4
 	MaxStreams       = 16
-	// MaxChunks caps the resume bitmap at 2 MiB (16 TiB at 1 MiB chunks).
-	MaxChunks = 1 << 24
+	// MaxChunks caps the total chunks in one offer, so resume bitmaps fit in
+	// one ACCEPT message (512 KiB of bits; 4 TiB at 1 MiB chunks).
+	MaxChunks = 1 << 22
+	// MaxFiles, MaxDepth and MaxPathLen bound what one offer may describe.
+	// An OFFER must fit in protocol.MaxControlSize (1 MiB), which allows
+	// roughly 10,000 files.
+	MaxFiles   = 10000
+	MaxDepth   = 64
+	MaxPathLen = 4096
+	// flushEvery is how many newly written chunks trigger a sidecar save.
+	flushEvery = 64
 )
 
 // Version is the protocol version sent in HELLO.
@@ -63,12 +72,38 @@ func (o Options) withDefaults() (Options, error) {
 	return o, nil
 }
 
-// Result describes a finished transfer.
-type Result struct {
-	Name     string // file name as offered
-	Path     string // receiver: final path on disk
+// FileResult is the outcome for one file.
+type FileResult struct {
+	Path     string // relative path as offered ("photos/a.jpg")
 	Size     uint64
-	Hash     string // BLAKE3, hex
+	Hash     string // BLAKE3, hex (sender: computed; receiver: of the data on disk)
 	Verified bool
-	Elapsed  time.Duration
+}
+
+// Skipped is an entry the sender left out of the offer, with the reason.
+type Skipped struct {
+	Path   string
+	Reason string
+}
+
+// Result describes a transfer, complete or not.
+type Result struct {
+	Files         []FileResult
+	Items         []string  // receiver: final paths of fully received top-level items
+	Skipped       []Skipped // sender: entries not offered (symlinks, unsafe names...)
+	Size          uint64    // total bytes offered
+	ChunksSent    uint64    // chunks that crossed the network this time
+	BytesSent     uint64    // payload bytes that crossed the network this time
+	ChunksSkipped uint64    // chunks the receiver already had (resume)
+	Elapsed       time.Duration
+}
+
+// Verified reports whether every file was verified.
+func (r Result) Verified() bool {
+	for _, f := range r.Files {
+		if !f.Verified {
+			return false
+		}
+	}
+	return len(r.Files) > 0
 }

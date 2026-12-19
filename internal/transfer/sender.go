@@ -4,10 +4,10 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -18,42 +18,62 @@ import (
 	"github.com/aaryan-soni-1701/cipher/internal/protocol"
 )
 
-// Send offers the file at path over conn and streams it using o.Streams
-// parallel data streams. It always closes conn before returning.
-func Send(ctx context.Context, conn *quic.Conn, path string, o Options) (Result, error) {
+// job is one chunk to send.
+type job struct {
+	file  int // index into the sender's file list
+	index uint64
+}
+
+// sfile is the sender's state for one offered file.
+type sfile struct {
+	src       Source
+	n         uint64
+	toSend    atomic.Int64  // chunks still to write to a stream
+	sent      chan struct{} // closed when toSend reaches 0
+	hash      string
+	hashed    chan struct{} // closed when hash is set
+	skipped   uint64        // chunks the receiver already had
+	skipBytes uint64
+}
+
+// Send offers the files and folders at paths over conn and streams them
+// using o.Streams parallel data streams, skipping chunks the receiver
+// already has (resume). It always closes conn before returning.
+func Send(ctx context.Context, conn *quic.Conn, paths []string, o Options) (Result, error) {
 	start := time.Now()
+	closeWith := func(reason string, err error) (Result, error) {
+		conn.CloseWithError(codeError, reason)
+		return Result{}, err
+	}
 	o, err := o.withDefaults()
 	if err != nil {
-		conn.CloseWithError(codeError, "bad options")
-		return Result{}, err
+		return closeWith("bad options", err)
 	}
-	f, err := os.Open(path)
+	srcs, dirs, skipped, err := BuildOffer(paths)
 	if err != nil {
-		conn.CloseWithError(codeError, "transfer failed")
-		return Result{}, err
+		return closeWith("transfer failed", err)
 	}
-	defer f.Close() // defer runs when Send returns, whichever path it takes
-	st, err := f.Stat()
-	if err != nil {
-		conn.CloseWithError(codeError, "transfer failed")
-		return Result{}, err
+	if len(srcs) == 0 && len(dirs) == 0 {
+		return closeWith("transfer failed", fmt.Errorf("transfer: nothing sendable in %v", paths))
 	}
-	if !st.Mode().IsRegular() {
-		conn.CloseWithError(codeError, "transfer failed")
-		return Result{}, fmt.Errorf("transfer: %s is not a regular file (folders arrive in stage 3)", path)
+
+	files := make([]*sfile, len(srcs))
+	byID := make(map[uint32]*sfile, len(srcs))
+	offer := protocol.Offer{TransferID: rand.Text(), ChunkSize: o.ChunkSize, Dirs: dirs}
+	res := Result{Skipped: skipped}
+	for i, s := range srcs {
+		f := &sfile{src: s, n: NumChunks(s.Entry.Size, o.ChunkSize),
+			sent: make(chan struct{}), hashed: make(chan struct{})}
+		files[i], byID[s.Entry.ID] = f, f
+		offer.Files = append(offer.Files, s.Entry)
+		res.Size += s.Entry.Size
+		res.Files = append(res.Files, FileResult{Path: s.Entry.Path, Size: s.Entry.Size})
 	}
-	name := filepath.Base(path)
-	if err := CheckName(name); err != nil {
-		conn.CloseWithError(codeError, "unsafe file name")
-		return Result{}, err
-	}
-	size := uint64(st.Size())
-	res := Result{Name: name, Size: size}
 
 	s := newSession(ctx, conn)
 	defer s.stop()
 	// A WaitGroup counts running goroutines; Wait blocks until all finish.
-	// Deferred so we never return while a goroutine still touches f.
+	// Deferred so we never return while a goroutine still reads a file.
 	var wg, workers sync.WaitGroup
 	defer wg.Wait()
 	defer workers.Wait()
@@ -64,23 +84,21 @@ func Send(ctx context.Context, conn *quic.Conn, path string, o Options) (Result,
 	if _, err := s.exchangeHello(o.Name, false); err != nil {
 		return res, s.fail(err)
 	}
-
-	transferID := rand.Text()
-	const fileID = 0
-	offer := protocol.Offer{TransferID: transferID, ChunkSize: o.ChunkSize,
-		Files: []protocol.FileEntry{{ID: fileID, Path: name, Size: size}}}
 	if err := s.send(offer); err != nil {
+		if errors.Is(err, protocol.ErrTooLarge) {
+			err = fmt.Errorf("transfer: too many files or names too long for one transfer "+
+				"(%d files); send fewer at a time: %w", len(srcs), err)
+		}
 		return res, s.fail(peerErr(err))
 	}
 	reply, err := protocol.ReadMessage(s.ctl)
 	if err != nil {
 		return res, s.fail(peerErr(err))
 	}
+	var accept protocol.Accept
 	switch r := reply.(type) {
 	case protocol.Accept:
-		if r.TransferID != transferID {
-			return res, s.fail(fmt.Errorf("%w: ACCEPT for unknown transfer", ErrProtocol))
-		}
+		accept = r
 	case protocol.Reject:
 		return res, s.fail(fmt.Errorf("%w: %s", ErrRejected, r.Reason))
 	case protocol.Cancel:
@@ -88,42 +106,81 @@ func Send(ctx context.Context, conn *quic.Conn, path string, o Options) (Result,
 	default:
 		return res, s.fail(fmt.Errorf("%w: expected ACCEPT, got %s", ErrProtocol, reply.Type()))
 	}
+	if accept.TransferID != offer.TransferID {
+		return res, s.fail(fmt.Errorf("%w: ACCEPT for unknown transfer", ErrProtocol))
+	}
+
+	// Apply the receiver's resume bitmaps (untrusted: check every one).
+	have := make(map[*sfile]bitmap, len(accept.Resume))
+	for id, raw := range accept.Resume {
+		f, ok := byID[id]
+		if !ok || !validBitmap(raw, f.n) {
+			return res, s.fail(fmt.Errorf("%w: bad resume bitmap for file %d", ErrProtocol, id))
+		}
+		have[f] = bitmap(raw)
+	}
+	var doneBytes atomic.Uint64
+	var toSend uint64
+	for _, f := range files {
+		if bm, ok := have[f]; ok {
+			for i := uint64(0); i < f.n; i++ {
+				if bm.has(i) {
+					l, _ := ChunkLen(f.src.Entry.Size, o.ChunkSize, i)
+					f.skipped++
+					f.skipBytes += uint64(l)
+				}
+			}
+		}
+		f.toSend.Store(int64(f.n - f.skipped))
+		if f.n == f.skipped {
+			close(f.sent)
+		}
+		toSend += f.n - f.skipped
+		res.ChunksSkipped += f.skipped
+		doneBytes.Add(f.skipBytes)
+	}
+	if o.OnProgress != nil {
+		o.OnProgress(doneBytes.Load(), res.Size)
+	}
 	ctlMsgs := s.readControl()
 
-	// Hash the file in order, in parallel with the (out-of-order) sending.
-	hashCh := make(chan string, 1)
+	// Hash every file in order, in parallel with the (out-of-order) sending.
+	// Resumed chunks still count: the hash covers the whole file.
 	wg.Go(func() {
-		h := blake3.New()
 		buf := make([]byte, 1<<20)
-		n, err := io.CopyBuffer(h, io.NewSectionReader(f, 0, int64(size)), buf)
-		if err == nil && uint64(n) != size {
-			err = fmt.Errorf("file is now %d bytes, was %d (did it change?)", n, size)
+		for _, f := range files {
+			h, err := hashLocal(s.ctx, f.src, buf)
+			if err != nil {
+				s.fail(err)
+				return
+			}
+			f.hash = h
+			close(f.hashed)
 		}
-		if err != nil {
-			s.fail(fmt.Errorf("transfer: hashing %s: %w", name, err))
-			return
-		}
-		hashCh <- hex.EncodeToString(h.Sum(nil))
 	})
 
-	// A channel is a typed, thread-safe queue. The producer feeds chunk
-	// indices; each worker takes the next one, so fast streams do more work.
-	n := NumChunks(size, o.ChunkSize)
-	indices := make(chan uint64, o.Streams)
+	// One queue of chunks across all files. Workers take the next chunk, so
+	// small files share streams and fast streams do more of the work.
+	jobs := make(chan job, o.Streams)
 	wg.Go(func() {
-		defer close(indices)
-		for i := uint64(0); i < n; i++ {
-			select {
-			case indices <- i:
-			case <-s.ctx.Done():
-				return
+		defer close(jobs)
+		for fi, f := range files {
+			bm := have[f]
+			for i := uint64(0); i < f.n; i++ {
+				if bm != nil && bm.has(i) {
+					continue
+				}
+				select {
+				case jobs <- job{fi, i}:
+				case <-s.ctx.Done():
+					return
+				}
 			}
 		}
 	})
 
-	var done atomic.Uint64
-	streams := min(uint64(o.Streams), n)
-	for range streams {
+	var sentChunks, sentBytes atomic.Uint64
+	for range min(uint64(o.Streams), toSend) {
 		workers.Go(func() {
 			ds, err := conn.OpenStreamSync(s.ctx)
 			if err != nil {
@@ -131,66 +188,90 @@ func Send(ctx context.Context, conn *quic.Conn, path string, o Options) (Result,
 				return
 			}
 			buf := make([]byte, o.ChunkSize)
-			for i := range indices {
-				l, _ := ChunkLen(size, o.ChunkSize, i)
-				if _, err := f.ReadAt(buf[:l], int64(i)*int64(o.ChunkSize)); err != nil {
-					s.fail(fmt.Errorf("transfer: reading %s (did it change?): %w", name, err))
+			var cur *os.File // each worker keeps at most one file open
+			curIdx := -1
+			defer func() {
+				if cur != nil {
+					cur.Close()
+				}
+			}()
+			for j := range jobs {
+				f := files[j.file]
+				if j.file != curIdx {
+					if cur != nil {
+						cur.Close()
+					}
+					if cur, err = os.Open(f.src.LocalPath); err != nil {
+						cur = nil
+						s.fail(fmt.Errorf("transfer: opening %s: %w", f.src.Entry.Path, err))
+						return
+					}
+					curIdx = j.file
+				}
+				l, _ := ChunkLen(f.src.Entry.Size, o.ChunkSize, j.index)
+				if _, err := cur.ReadAt(buf[:l], int64(j.index)*int64(o.ChunkSize)); err != nil {
+					s.fail(fmt.Errorf("transfer: reading %s (did it change?): %w", f.src.Entry.Path, err))
 					return
 				}
-				if err := protocol.WriteChunk(ds, fileID, i, buf[:l]); err != nil {
+				if err := protocol.WriteChunk(ds, f.src.Entry.ID, j.index, buf[:l]); err != nil {
 					s.fail(peerErr(err))
 					return
 				}
-				d := done.Add(uint64(l))
+				sentChunks.Add(1)
+				sentBytes.Add(uint64(l))
+				if f.toSend.Add(-1) == 0 {
+					close(f.sent)
+				}
+				d := doneBytes.Add(uint64(l))
 				if o.OnProgress != nil {
-					o.OnProgress(d, size)
+					o.OnProgress(d, res.Size)
 				}
 			}
 			ds.Close()
 		})
 	}
 
-	var hash string
-	select {
-	case hash = <-hashCh:
-	case <-s.ctx.Done():
-		return res, s.err
-	}
-	res.Hash = hash
-	// Every chunk must be written to its stream before we announce the hash.
-	workers.Wait()
-	if s.failed() {
-		return res, s.err
-	}
-	if err := s.send(protocol.FileDone{FileID: fileID, BLAKE3: hash}); err != nil {
-		return res, s.fail(peerErr(err))
-	}
-	if err := s.send(protocol.Done{}); err != nil {
-		return res, s.fail(peerErr(err))
-	}
+	// Announce each file's hash once it is hashed and all its chunks are
+	// written to a stream, then DONE.
+	wg.Go(func() {
+		for _, f := range files {
+			for _, ch := range []chan struct{}{f.hashed, f.sent} {
+				select {
+				case <-ch:
+				case <-s.ctx.Done():
+					return
+				}
+			}
+			if err := s.send(protocol.FileDone{FileID: f.src.Entry.ID, BLAKE3: f.hash}); err != nil {
+				s.fail(peerErr(err))
+				return
+			}
+		}
+		if err := s.send(protocol.Done{}); err != nil {
+			s.fail(peerErr(err))
+		}
+	})
 
-	for {
+	// Collect one VERIFIED per file.
+	results := make(map[uint32]bool, len(files))
+	for len(results) < len(files) {
 		select {
 		case <-s.ctx.Done():
+			res.ChunksSent, res.BytesSent = sentChunks.Load(), sentBytes.Load()
 			return res, s.err
 		case m, ok := <-ctlMsgs:
 			if !ok {
-				return res, s.fail(fmt.Errorf("%w: control stream closed before VERIFIED", ErrProtocol))
+				return res, s.fail(fmt.Errorf("%w: control stream closed before every VERIFIED", ErrProtocol))
 			}
 			switch m := m.(type) {
 			case protocol.Verified:
-				if m.FileID != fileID {
+				if _, known := byID[m.FileID]; !known {
 					return res, s.fail(fmt.Errorf("%w: VERIFIED for unknown file", ErrProtocol))
 				}
-				res.Verified = m.OK
-				res.Elapsed = time.Since(start)
-				var err error
-				if !m.OK {
-					err = ErrVerifyFailed
+				if _, dup := results[m.FileID]; dup {
+					return res, s.fail(fmt.Errorf("%w: duplicate VERIFIED", ErrProtocol))
 				}
-				s.finish(err)
-				conn.CloseWithError(codeDone, "done")
-				return res, err
+				results[m.FileID] = m.OK
 			case protocol.Cancel:
 				return res, s.fail(fmt.Errorf("%w: %s", ErrCancelled, m.Reason))
 			default:
@@ -198,4 +279,50 @@ func Send(ctx context.Context, conn *quic.Conn, path string, o Options) (Result,
 			}
 		}
 	}
+
+	var final error
+	for i, f := range files {
+		res.Files[i].Hash = f.hash
+		res.Files[i].Verified = results[f.src.Entry.ID]
+		if !res.Files[i].Verified {
+			final = ErrVerifyFailed
+		}
+	}
+	res.ChunksSent, res.BytesSent = sentChunks.Load(), sentBytes.Load()
+	res.Elapsed = time.Since(start)
+	s.finish(final)
+	conn.CloseWithError(codeDone, "done")
+	return res, final
+}
+
+// hashLocal hashes a source file in order and checks it still has the size
+// that was offered.
+func hashLocal(ctx context.Context, src Source, buf []byte) (string, error) {
+	f, err := os.Open(src.LocalPath)
+	if err != nil {
+		return "", fmt.Errorf("transfer: opening %s: %w", src.Entry.Path, err)
+	}
+	defer f.Close()
+	h := blake3.New()
+	n, err := io.CopyBuffer(h, ctxReader{ctx, f}, buf)
+	if err == nil && uint64(n) != src.Entry.Size {
+		err = fmt.Errorf("now %d bytes, was %d (did it change?)", n, src.Entry.Size)
+	}
+	if err != nil {
+		return "", fmt.Errorf("transfer: hashing %s: %w", src.Entry.Path, err)
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// ctxReader stops a long read (hashing a big file) when ctx is cancelled.
+type ctxReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (c ctxReader) Read(p []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return c.r.Read(p)
 }

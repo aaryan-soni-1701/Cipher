@@ -19,23 +19,22 @@ import (
 // A disk error on the receiver (e.g. disk full) must abort both sides and
 // never produce a final file.
 func TestReceiverWriteErrorAbortsBothSides(t *testing.T) {
-	// Swap in a .part file opened read-only, so every WriteAt fails.
-	orig := createPartFile
-	t.Cleanup(func() { createPartFile = orig })
-	createPartFile = func(path string, size uint64) (*os.File, error) {
-		f, err := orig(path, size)
-		if err != nil {
-			return nil, err
+	// Swap in staged files opened read-only (after creation), so every
+	// WriteAt fails as it would on a full disk.
+	orig := openStaged
+	t.Cleanup(func() { openStaged = orig })
+	openStaged = func(fsys *os.Root, name string, flag int) (*os.File, error) {
+		if flag&os.O_EXCL != 0 {
+			return orig(fsys, name, flag)
 		}
-		f.Close()
-		return os.Open(path)
+		return fsys.OpenFile(name, os.O_RDONLY, 0)
 	}
 
 	src, dst := t.TempDir(), t.TempDir()
 	path := writeRandomFile(t, src, "data.bin", 4<<20)
 	sc, rc := newPair(t)
 	recvCh := startReceive(t, rc, dst)
-	_, err := Send(testCtx(t), sc, path, Options{})
+	_, err := Send(testCtx(t), sc, []string{path}, Options{})
 	if !errors.Is(err, ErrCancelled) {
 		t.Fatalf("sender: got %v, want ErrCancelled", err)
 	}
@@ -68,7 +67,7 @@ func TestSenderFileShrinksMidway(t *testing.T) {
 			})
 		}
 	}}
-	_, err := Send(testCtx(t), sc, path, o)
+	_, err := Send(testCtx(t), sc, []string{path}, o)
 	if err == nil {
 		t.Fatal("send succeeded although the file shrank")
 	}
@@ -142,7 +141,5 @@ func TestReceiverDetectsSilentSender(t *testing.T) {
 	if d := time.Since(start); d > 25*time.Second { // ~1 s idle, but QUIC waits ≥ 3 PTOs
 		t.Fatalf("took %v to notice", d)
 	}
-	if names := listDir(t, dst); len(names) != 1 || names[0] != "f.bin.part" {
-		t.Fatalf("dst = %v, want only f.bin.part", names)
-	}
+	assertPartial(t, dst, "f.bin")
 }

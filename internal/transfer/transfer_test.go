@@ -8,6 +8,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"runtime/pprof"
 	"sort"
 	"sync/atomic"
 	"testing"
@@ -134,6 +135,7 @@ func waitRecv(t *testing.T, ch <-chan recvOut) recvOut {
 	case r := <-ch:
 		return r
 	case <-time.After(30 * time.Second):
+		pprof.Lookup("goroutine").WriteTo(os.Stderr, 2) // show where it's stuck
 		t.Fatal("Receive did not return")
 		return recvOut{}
 	}
@@ -161,7 +163,7 @@ func transferAndCheck(t *testing.T, size int64, o Options) {
 			}
 		}
 	}
-	sres, err := Send(testCtx(t), sc, path, o)
+	sres, err := Send(testCtx(t), sc, []string{path}, o)
 	if err != nil {
 		t.Fatalf("send: %v", err)
 	}
@@ -169,17 +171,17 @@ func transferAndCheck(t *testing.T, size int64, o Options) {
 	if rr.err != nil {
 		t.Fatalf("receive: %v", rr.err)
 	}
-	if !sres.Verified || !rr.res.Verified {
+	if !sres.Verified() || !rr.res.Verified() {
 		t.Fatalf("not verified: send %+v recv %+v", sres, rr.res)
 	}
-	if sres.Hash != want || rr.res.Hash != want {
-		t.Fatalf("hash mismatch: file %s send %s recv %s", want, sres.Hash, rr.res.Hash)
+	if sres.Files[0].Hash != want || rr.res.Files[0].Hash != want {
+		t.Fatalf("hash mismatch: file %s send %s recv %s", want, sres.Files[0].Hash, rr.res.Files[0].Hash)
 	}
 	if got := hashPath(t, filepath.Join(dst, "data.bin")); got != want {
 		t.Fatalf("received file hash %s, want %s", got, want)
 	}
-	if rr.res.Path != filepath.Join(dst, "data.bin") {
-		t.Fatalf("path %q", rr.res.Path)
+	if len(rr.res.Items) != 1 || rr.res.Items[0] != filepath.Join(dst, "data.bin") {
+		t.Fatalf("items %q", rr.res.Items)
 	}
 	if names := listDir(t, dst); len(names) != 1 {
 		t.Fatalf("leftover files in dst: %v", names)
@@ -221,15 +223,15 @@ func TestReceiveDoesNotOverwrite(t *testing.T) {
 	}
 	sc, rc := newPair(t)
 	recvCh := startReceive(t, rc, dst)
-	if _, err := Send(testCtx(t), sc, path, Options{}); err != nil {
+	if _, err := Send(testCtx(t), sc, []string{path}, Options{}); err != nil {
 		t.Fatal(err)
 	}
 	rr := waitRecv(t, recvCh)
 	if rr.err != nil {
 		t.Fatal(rr.err)
 	}
-	if rr.res.Path != filepath.Join(dst, "data (1).bin") {
-		t.Fatalf("saved as %q", rr.res.Path)
+	if len(rr.res.Items) != 1 || rr.res.Items[0] != filepath.Join(dst, "data (1).bin") {
+		t.Fatalf("saved as %q", rr.res.Items)
 	}
 	if b, _ := os.ReadFile(filepath.Join(dst, "data.bin")); string(b) != "keep me" {
 		t.Fatal("existing file was overwritten")
@@ -274,7 +276,8 @@ func TestReceiverRejectsBadOffers(t *testing.T) {
 	cases := map[string]protocol.Offer{
 		"path traversal":   {TransferID: "t", ChunkSize: fakeChunk, Files: []protocol.FileEntry{{ID: 1, Path: "../evil", Size: 1}}},
 		"absolute path":    {TransferID: "t", ChunkSize: fakeChunk, Files: []protocol.FileEntry{{ID: 1, Path: "/etc/passwd", Size: 1}}},
-		"two files":        {TransferID: "t", ChunkSize: fakeChunk, Files: []protocol.FileEntry{{ID: 1, Path: "a", Size: 1}, {ID: 2, Path: "b", Size: 1}}},
+		"duplicate path":   {TransferID: "t", ChunkSize: fakeChunk, Files: []protocol.FileEntry{{ID: 1, Path: "a", Size: 1}, {ID: 2, Path: "A", Size: 1}}},
+		"nested traversal": {TransferID: "t", ChunkSize: fakeChunk, Files: []protocol.FileEntry{{ID: 1, Path: "d/../../x", Size: 1}}},
 		"no files":         {TransferID: "t", ChunkSize: fakeChunk},
 		"zero chunk size":  {TransferID: "t", ChunkSize: 0, Files: []protocol.FileEntry{{ID: 1, Path: "a", Size: 1}}},
 		"huge chunk size":  {TransferID: "t", ChunkSize: MaxChunkSize + 1, Files: []protocol.FileEntry{{ID: 1, Path: "a", Size: 1}}},
@@ -376,9 +379,7 @@ func TestReceiverDetectsHashMismatch(t *testing.T) {
 	if !errors.Is(rr.err, ErrVerifyFailed) {
 		t.Fatalf("got %v, want ErrVerifyFailed", rr.err)
 	}
-	if names := listDir(t, dst); len(names) != 1 || names[0] != "f.bin.part" {
-		t.Fatalf("dst = %v, want only f.bin.part", names)
-	}
+	assertPartial(t, dst, "f.bin")
 }
 
 func TestReceiverSenderDisconnectsMidway(t *testing.T) {
@@ -397,9 +398,7 @@ func TestReceiverSenderDisconnectsMidway(t *testing.T) {
 	if rr.err == nil {
 		t.Fatal("receive succeeded after the sender vanished")
 	}
-	if names := listDir(t, dst); len(names) != 1 || names[0] != "f.bin.part" {
-		t.Fatalf("dst = %v, want only f.bin.part", names)
-	}
+	assertPartial(t, dst, "f.bin")
 }
 
 func TestReceiverRefusesSymlinkedPart(t *testing.T) {
@@ -445,7 +444,7 @@ func TestSenderHandlesReject(t *testing.T) {
 		o, _ := m.(protocol.Offer)
 		protocol.WriteMessage(ctl, protocol.Reject{TransferID: o.TransferID, Reason: "no thanks"})
 	}()
-	_, err := Send(testCtx(t), sc, path, Options{})
+	_, err := Send(testCtx(t), sc, []string{path}, Options{})
 	if !errors.Is(err, ErrRejected) {
 		t.Fatalf("got %v, want ErrRejected", err)
 	}
@@ -463,16 +462,27 @@ func TestSenderHandlesVersionMismatch(t *testing.T) {
 		protocol.ReadMessage(ctl)
 		protocol.WriteMessage(ctl, protocol.Hello{Name: "r", Version: "99"})
 	}()
-	_, err := Send(testCtx(t), sc, path, Options{})
+	_, err := Send(testCtx(t), sc, []string{path}, Options{})
 	if !errors.Is(err, ErrProtocol) {
 		t.Fatalf("got %v, want ErrProtocol", err)
 	}
 }
 
-func TestSendRejectsDirectory(t *testing.T) {
+func TestSendRejectsMissingPath(t *testing.T) {
 	sc, _ := newPair(t)
-	if _, err := Send(testCtx(t), sc, t.TempDir(), Options{}); err == nil {
-		t.Fatal("sending a directory should fail in stage 2")
+	if _, err := Send(testCtx(t), sc, []string{filepath.Join(t.TempDir(), "nope")}, Options{}); err == nil {
+		t.Fatal("sending a missing path should fail")
+	}
+}
+
+// assertPartial checks that dst holds only the staged data and resume
+// sidecar for item: no final file.
+func assertPartial(t *testing.T, dst, item string) {
+	t.Helper()
+	names := listDir(t, dst)
+	want := []string{item + ".cipher-resume", item + ".part"}
+	if len(names) != 2 || names[0] != want[0] || names[1] != want[1] {
+		t.Fatalf("dst = %v, want %v", names, want)
 	}
 }
 
@@ -487,7 +497,7 @@ func TestSendCancelledByContext(t *testing.T) {
 			cancel()
 		}
 	}}
-	_, err := Send(ctx, sc, path, o)
+	_, err := Send(ctx, sc, []string{path}, o)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("got %v, want context.Canceled", err)
 	}

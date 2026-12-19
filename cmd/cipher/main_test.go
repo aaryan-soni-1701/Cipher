@@ -30,6 +30,12 @@ func TestHumanBytes(t *testing.T) {
 	}
 }
 
+func TestPlural(t *testing.T) {
+	if plural(1, "file") != "1 file" || plural(0, "file") != "0 files" || plural(1000, "file") != "1000 files" {
+		t.Fatal("bad plural")
+	}
+}
+
 func TestRate(t *testing.T) {
 	if got := rate(100e6, time.Second); got != "100.0 MB/s" {
 		t.Errorf("rate = %q", got)
@@ -45,7 +51,6 @@ func TestRunSendRejectsBadArgs(t *testing.T) {
 	cases := map[string][]string{
 		"no args":         {},
 		"missing file":    {"--to", "127.0.0.1:1", "--fp", fp},
-		"two files":       {"--to", "127.0.0.1:1", "--fp", fp, "a", "b"},
 		"missing fp":      {"--to", "127.0.0.1:1", "file"},
 		"short fp":        {"--to", "127.0.0.1:1", "--fp", "abcd", "file"},
 		"non-hex fp":      {"--to", "127.0.0.1:1", "--fp", strings.Repeat("zz", 32), "file"},

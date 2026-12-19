@@ -18,9 +18,9 @@ func allMessages() []Message {
 		PairFail{AttemptsLeft: 3},
 		SASConfirm{OK: true},
 		Offer{TransferID: "t1", ChunkSize: 1 << 20, Files: []FileEntry{
-			{ID: 0, Path: "a.txt", Size: 10},
-			{ID: 1, Path: "dir/b.bin", Size: 1<<64 - 1},
-		}},
+			{ID: 0, Path: "a.txt", Size: 10, MTime: 1700000000123456789},
+			{ID: 1, Path: "dir/b.bin", Size: 1<<64 - 1, MTime: -1},
+		}, Dirs: []string{"dir", "dir/empty"}},
 		Accept{TransferID: "t1", Resume: map[uint32][]byte{1: {0xff, 0x01}}},
 		Accept{TransferID: "t2"},
 		Reject{TransferID: "t1", Reason: "no space"},

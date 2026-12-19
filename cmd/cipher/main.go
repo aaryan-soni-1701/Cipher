@@ -1,9 +1,10 @@
 // Command cipher shares files between two computers on the same local network.
 //
 //	cipher receive [--dir DIR] [--port N]
-//	cipher send --to IP:PORT --fp FINGERPRINT [--streams N] [--chunk-size 1M] FILE
+//	cipher send --to IP:PORT --fp FINGERPRINT [--streams N] [--chunk-size 1M] FILE_OR_FOLDER...
 //
-// Stage 2: terminal only, one file per run. The UI arrives in stage 5.
+// Terminal only for now; the UI arrives in stage 5. An interrupted transfer
+// resumes when the same send is run again.
 package main
 
 import (
@@ -31,11 +32,13 @@ const usage = `cipher: fast, private, offline file sharing on your local network
 
 Usage:
   cipher receive [--dir DIR] [--port N] [--name NAME]
-  cipher send --to IP:PORT --fp FINGERPRINT [--streams N] [--chunk-size SIZE] FILE
+  cipher send --to IP:PORT --fp FINGERPRINT [--streams N] [--chunk-size SIZE] FILE_OR_FOLDER...
   cipher --version
 
 Start "receive" on one computer; it prints the exact "send" command to run on
-the other.
+the other. If a transfer is interrupted, run both commands again: it resumes
+where it stopped. To start over instead, delete the ".part" and
+".cipher-resume" entries in the receiving folder.
 `
 
 func main() {
@@ -95,7 +98,7 @@ func runReceive(ctx context.Context, args []string) error {
 	fmt.Printf("Fingerprint: %s\n\n", id.Fingerprint)
 	fmt.Println("On the other computer, run:")
 	for _, ip := range lanIPs() {
-		fmt.Printf("  cipher send --to %s --fp %s FILE\n", net.JoinHostPort(ip, strconv.Itoa(p)), id.Fingerprint)
+		fmt.Printf("  cipher send --to %s --fp %s FILE_OR_FOLDER...\n", net.JoinHostPort(ip, strconv.Itoa(p)), id.Fingerprint)
 	}
 	fmt.Println("\nWaiting for a sender... (Ctrl-C to stop)")
 
@@ -103,19 +106,43 @@ func runReceive(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	ln.Close() // one transfer per run in stage 2
+	ln.Close() // one transfer per run
 	fmt.Printf("Connected: %s\n", conn.RemoteAddr())
 
 	prog := newProgress()
 	res, err := transfer.Receive(ctx, conn, *dir, transfer.Options{Name: *name, OnProgress: prog.update})
 	prog.stop()
+	printFailures(res)
 	if err != nil {
+		if res.ChunksSent+res.ChunksSkipped > 0 {
+			fmt.Fprintln(os.Stderr, "Partial data kept: run the same transfer again to resume.")
+		}
 		return err
 	}
-	fmt.Printf("Received %s (%s) in %s, %s\n", res.Path, humanBytes(res.Size),
-		res.Elapsed.Round(time.Millisecond), rate(res.Size, res.Elapsed))
-	fmt.Printf("BLAKE3 %s  verified ✓\n", res.Hash)
+	fmt.Printf("Received %s (%s) in %s, %s%s\n", plural(len(res.Files), "file"), humanBytes(res.Size),
+		res.Elapsed.Round(time.Millisecond), rate(res.BytesSent, res.Elapsed), resumeNote(res))
+	for _, it := range res.Items {
+		fmt.Printf("  saved %s\n", it)
+	}
+	fmt.Println("All files verified ✓ (BLAKE3)")
 	return nil
+}
+
+// printFailures lists files that failed their integrity check.
+func printFailures(res transfer.Result) {
+	for _, f := range res.Files {
+		if f.Hash != "" && !f.Verified {
+			fmt.Fprintf(os.Stderr, "  ✗ %s failed its integrity check\n", f.Path)
+		}
+	}
+}
+
+func resumeNote(res transfer.Result) string {
+	if res.ChunksSkipped == 0 {
+		return ""
+	}
+	total := res.ChunksSent + res.ChunksSkipped
+	return fmt.Sprintf(" (resumed: %d of %d chunks were already there)", res.ChunksSkipped, total)
 }
 
 func runSend(ctx context.Context, args []string) error {
@@ -126,8 +153,8 @@ func runSend(ctx context.Context, args []string) error {
 	chunk := fs.String("chunk-size", "1M", "chunk size, e.g. 256K, 1M, 4M")
 	name := fs.String("name", "", "display name shown to the receiver")
 	fs.Parse(args)
-	if *to == "" || *fpHex == "" || fs.NArg() != 1 {
-		return errors.New("usage: cipher send --to IP:PORT --fp FINGERPRINT FILE")
+	if *to == "" || *fpHex == "" || fs.NArg() == 0 {
+		return errors.New("usage: cipher send --to IP:PORT --fp FINGERPRINT FILE_OR_FOLDER...")
 	}
 	fp, err := transport.ParseFingerprint(*fpHex)
 	if err != nil {
@@ -151,15 +178,20 @@ func runSend(ctx context.Context, args []string) error {
 	fmt.Printf("Connected to %s (fingerprint verified)\n", *to)
 
 	prog := newProgress()
-	res, err := transfer.Send(ctx, conn, fs.Arg(0), transfer.Options{
+	res, err := transfer.Send(ctx, conn, fs.Args(), transfer.Options{
 		ChunkSize: chunkSize, Streams: *streams, Name: *name, OnProgress: prog.update})
 	prog.stop()
+	for _, sk := range res.Skipped {
+		fmt.Fprintf(os.Stderr, "  skipped %s: %s\n", sk.Path, sk.Reason)
+	}
+	printFailures(res)
 	if err != nil {
 		return err
 	}
-	fmt.Printf("Sent %s (%s) in %s, %s, %d streams × %s chunks\n", res.Name, humanBytes(res.Size),
-		res.Elapsed.Round(time.Millisecond), rate(res.Size, res.Elapsed), *streams, humanBytes(uint64(chunkSize)))
-	fmt.Printf("BLAKE3 %s  verified by receiver ✓\n", res.Hash)
+	fmt.Printf("Sent %s (%s) in %s, %s, %d streams × %s chunks%s\n", plural(len(res.Files), "file"),
+		humanBytes(res.Size), res.Elapsed.Round(time.Millisecond), rate(res.BytesSent, res.Elapsed),
+		*streams, humanBytes(uint64(chunkSize)), resumeNote(res))
+	fmt.Println("All files verified by the receiver ✓ (BLAKE3)")
 	return nil
 }
 
@@ -261,6 +293,13 @@ func humanBytes(b uint64) string {
 		return fmt.Sprintf("%.1f KiB", float64(b)/(1<<10))
 	}
 	return fmt.Sprintf("%d B", b)
+}
+
+func plural(n int, word string) string {
+	if n == 1 {
+		return "1 " + word
+	}
+	return fmt.Sprintf("%d %ss", n, word)
 }
 
 func rate(b uint64, d time.Duration) string {

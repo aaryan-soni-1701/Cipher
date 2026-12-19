@@ -41,11 +41,13 @@ Android or iOS, Wi-Fi Direct, Bluetooth, internet relay, accounts, cloud anythin
 - [ ] **Untrusted input:** sanitise every path (no `..`, absolute paths, drive letters or
       symlinks); cap message sizes; check that file sizes and chunk indices are in range;
       check free disk space before accepting.
+      *(Done so far: paths, symlinks (via `os.Root`), message sizes, sizes and chunk ranges.
+      Still to do in stage 4: the free-disk-space check.)*
 - [ ] **Local UI hardening:** bind to 127.0.0.1, random token in the URL, `Host` header check.
 - [ ] **No logs** of file contents, keys or codes. No network calls outside the LAN.
 
 ### Transfer
-- [ ] Send **files and folders** (folder structure preserved).
+- [x] Send **files and folders** (folder structure preserved).
 - [x] **Chunking:** 1 MiB chunks (configurable), framed as
       `[fileID u32][chunkIndex u64][length u32][data]`.
 - [x] **Parallel streams:** one control stream plus N data streams (default 4, configurable).
@@ -53,11 +55,12 @@ Android or iOS, Wi-Fi Direct, Bluetooth, internet relay, accounts, cloud anythin
       Rename on completion.
 - [x] **Integrity:** the sender computes the BLAKE3 hash of each file while sending; the receiver
       verifies it after writing. A mismatch marks the file failed.
-- [ ] **Resume:** the receiver keeps a sidecar `<name>.cipher-resume` with a bitmap of completed
+- [x] **Resume:** the receiver keeps a sidecar `<name>.cipher-resume` with a bitmap of completed
       chunks (flushed every ~64 chunks). On reconnect it sends `RESUME` with the bitmap, and
       the sender skips completed chunks.
-- [ ] **Small files:** many small files reuse streams; there's no per-file handshake.
-- [ ] **Cancel** from either side; partial files are kept for resume unless the user discards them.
+- [x] **Small files:** many small files reuse streams; there's no per-file handshake.
+- [x] **Cancel** from either side; partial files are kept for resume unless the user discards them.
+      *(CLI: delete the `.part` / `.cipher-resume` to discard; a Discard button comes with the UI in stage 5.)*
 
 ### UI (local web page)
 - [ ] Nearby devices list with display names
@@ -109,7 +112,7 @@ Sending is a physical gesture: you flick the file up and away toward the other d
 | `PAIR {code}` | sender → receiver | prove knowledge of the pairing code |
 | `PAIR_OK` / `PAIR_FAIL {attemptsLeft}` | receiver → sender | result |
 | `SAS_CONFIRM {ok}` | both | user confirmed the emojis match |
-| `OFFER {transferID, chunkSize, files:[{id, path, size}]}` | sender → receiver | what will be sent |
+| `OFFER {transferID, chunkSize, files:[{id, path, size, mtime}], dirs}` | sender → receiver | what will be sent |
 | `ACCEPT {transferID, resume:{fileID: bitmapBase64}}` / `REJECT` | receiver → sender | decision, plus chunks already held |
 | `FILE_DONE {fileID, blake3}` | sender → receiver | file finished, expected hash |
 | `VERIFIED {fileID, ok}` | receiver → sender | integrity result |
@@ -149,7 +152,7 @@ Build one stage at a time. **After each stage, stop.** The user tests it by hand
   Localhost is CPU-bound (both peers share 4 vCPUs), so streams don't help here; re-measure
   on a real Wi-Fi link in stage 6.
 
-### Stage 3: Reliability (~3 h)
+### Stage 3: Reliability (~3 h) ✅ done
 - Resume: bitmap sidecar, RESUME in ACCEPT; only missing chunks are re-sent.
 - Folders (structure preserved) and many small files without per-file slowdown.
 - Cancel from either side.
@@ -157,6 +160,10 @@ Build one stage at a time. **After each stage, stop.** The user tests it by hand
 - **You'll have:** a transfer engine that survives drops and handles real-world folders.
 - **Try it:** kill the receiver at 50%, restart, confirm it resumes; send a folder of
   1,000 small files.
+- *Measured (cloud VM, localhost):* `kill -9` of the receiver mid-way on 2 GiB → 1,119 of
+  2,048 chunks kept, the rerun sent only the rest, SHA-256 matched. 1,000 × 64 KiB files in
+  ~0.39 s vs ~0.21 s for one 62.5 MiB file (~0.2 ms per file); 10,000 files in 3.5 s.
+  5% packet loss + 2 ms delay: transfer completes and verifies.
 
 ### Stage 4: Pairing and security (~3 h)
 - mDNS discovery (random display name, nothing identifying).
@@ -218,3 +225,5 @@ Build one stage at a time. **After each stage, stop.** The user tests it by hand
 - Multi-receiver broadcast
 - Cable mode (Thunderbolt / Ethernet auto-detect)
 - Benchmarks against LocalSend and Quick Share; bottleneck indicator (disk / CPU / network)
+- Folders over ~10,000 files (v1 caps one OFFER at 1 MiB): paginated or streamed offers
+- Resume without re-reading already-verified files on the sender (cache hashes)
