@@ -25,13 +25,26 @@ var (
 	ErrBadPeerCert = errors.New("transport: peer must present exactly one Ed25519 certificate")
 )
 
-// quicConfig holds QUIC settings shared by both sides. Flow-control windows
-// are left at quic-go defaults until stage 2 measures throughput.
+// Limits that bound memory per connection. MaxIncomingStreams must be at
+// least 1 control + transfer.MaxStreams (16) data streams.
+const (
+	MaxIncomingStreams         = 32
+	MaxStreamReceiveWindow     = 16 << 20 // per stream, bytes in flight
+	MaxConnectionReceiveWindow = 64 << 20 // whole connection
+)
+
+// quicConfig holds QUIC settings shared by both sides. The receive windows
+// start small and quic-go grows them up to the max as the link proves fast;
+// larger windows keep a fast LAN busy at the cost of buffered memory.
 func quicConfig() *quic.Config {
 	return &quic.Config{
-		HandshakeIdleTimeout: 10 * time.Second,
-		MaxIdleTimeout:       30 * time.Second,
-		KeepAlivePeriod:      10 * time.Second,
+		HandshakeIdleTimeout:       10 * time.Second,
+		MaxIdleTimeout:             30 * time.Second,
+		KeepAlivePeriod:            10 * time.Second,
+		MaxIncomingStreams:         MaxIncomingStreams,
+		MaxIncomingUniStreams:      -1, // we only use bidirectional streams
+		MaxStreamReceiveWindow:     MaxStreamReceiveWindow,
+		MaxConnectionReceiveWindow: MaxConnectionReceiveWindow,
 	}
 }
 
@@ -116,7 +129,34 @@ func Dial(ctx context.Context, addr string, id *Identity, expected Fingerprint) 
 	if expected.IsZero() {
 		return nil, ErrNoPin
 	}
+	if err := checkLocal(addr); err != nil {
+		return nil, err
+	}
 	c, err := quic.DialAddr(ctx, addr, ClientTLSConfig(id, expected), quicConfig())
+	if err != nil {
+		return nil, fmt.Errorf("transport: dial %s: %w", addr, err)
+	}
+	return c, nil
+}
+
+// DialForSAS connects to addr WITHOUT pinning the peer's certificate, for
+// the discovery and manual paths where no fingerprint is known yet. The
+// connection is encrypted but not authenticated: a man in the middle is
+// possible until both users have compared the number check (SAS) derived
+// from it. The caller MUST run that check (package pairing does) before
+// trusting the peer or sending anything secret.
+func DialForSAS(ctx context.Context, addr string, id *Identity) (*quic.Conn, error) {
+	if err := checkLocal(addr); err != nil {
+		return nil, err
+	}
+	tc := baseTLSConfig(id)
+	tc.ServerName = "cipher"
+	tc.InsecureSkipVerify = true // authenticated by the SAS instead; see above
+	tc.VerifyConnection = func(cs tls.ConnectionState) error {
+		_, err := checkPeerCert(cs)
+		return err
+	}
+	c, err := quic.DialAddr(ctx, addr, tc, quicConfig())
 	if err != nil {
 		return nil, fmt.Errorf("transport: dial %s: %w", addr, err)
 	}

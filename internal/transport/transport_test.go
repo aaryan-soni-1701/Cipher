@@ -1,11 +1,13 @@
 package transport
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/tls"
 	"errors"
 	"io"
+	"net"
 	"strings"
 	"testing"
 	"time"
@@ -221,5 +223,66 @@ func TestDialWrongALPN(t *testing.T) {
 	if err == nil {
 		c.CloseWithError(0, "")
 		t.Fatal("handshake succeeded with wrong ALPN")
+	}
+}
+
+// The number check (SAS) is derived from the TLS keying-material exporter:
+// both ends of one connection must get the same bytes, and a different
+// connection must get different ones.
+func TestExporterMatchesAcrossConnection(t *testing.T) {
+	server, client := mustIdentity(t), mustIdentity(t)
+	addr, conns := startEchoServer(t, server)
+	export := func(c *quic.Conn) []byte {
+		st := c.ConnectionState().TLS
+		b, err := st.ExportKeyingMaterial("EXPORTER-cipher-test", nil, 32)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	c1, err := DialForSAS(ctxTimeout(t, 5*time.Second), addr, client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c1.CloseWithError(0, "")
+	s1 := <-conns
+	if !bytes.Equal(export(c1), export(s1)) {
+		t.Fatal("exporter differs between the two ends")
+	}
+	c2, err := Dial(ctxTimeout(t, 5*time.Second), addr, client, server.Fingerprint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c2.CloseWithError(0, "")
+	if bytes.Equal(export(c1), export(c2)) {
+		t.Fatal("two connections share exporter output")
+	}
+	if fp, err := PeerFingerprint(c1); err != nil || fp != server.Fingerprint {
+		t.Fatalf("unpinned dial: peer %v, %v", fp, err)
+	}
+}
+
+// Cipher never contacts anything outside the local network, even when a
+// pasted link or a fake mDNS answer names a public address or a host name.
+func TestDialOnlyLocalAddresses(t *testing.T) {
+	id := mustIdentity(t)
+	for _, addr := range []string{"8.8.8.8:4242", "[2001:4860:4860::8888]:4242", "example.com:4242", "1.1.1.1:1"} {
+		ctx := ctxTimeout(t, 2*time.Second)
+		if _, err := Dial(ctx, addr, id, id.Fingerprint); !errors.Is(err, ErrNotLocal) {
+			t.Errorf("Dial(%s) = %v, want ErrNotLocal", addr, err)
+		}
+		if _, err := DialForSAS(ctx, addr, id); !errors.Is(err, ErrNotLocal) {
+			t.Errorf("DialForSAS(%s) = %v, want ErrNotLocal", addr, err)
+		}
+	}
+	for _, ip := range []string{"127.0.0.1", "::1", "10.1.2.3", "172.20.10.2", "192.168.137.1", "169.254.9.9", "100.64.0.1", "fd00::1", "fe80::1"} {
+		if !IsLocal(net.ParseIP(ip)) {
+			t.Errorf("IsLocal(%s) = false, want true", ip)
+		}
+	}
+	for _, ip := range []string{"8.8.8.8", "172.32.0.1", "100.128.0.1", "2001:db8::1", "224.0.0.251", "0.0.0.0"} {
+		if IsLocal(net.ParseIP(ip)) {
+			t.Errorf("IsLocal(%s) = true, want false", ip)
+		}
 	}
 }

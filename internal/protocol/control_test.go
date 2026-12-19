@@ -13,14 +13,18 @@ import (
 func allMessages() []Message {
 	return []Message{
 		Hello{Name: "laptop-a", Version: "1"},
-		Pair{Code: "123456"},
+		Hello{Name: "laptop-b", Version: "1", Port: 52987},
+		Pair{Method: PairCode, Code: "123456"},
+		Pair{Method: PairSAS},
+		SASCommit{Commit: make([]byte, 32)},
+		SASNonce{Nonce: []byte{1, 2, 3}},
 		PairOK{},
 		PairFail{AttemptsLeft: 3},
 		SASConfirm{OK: true},
-		Offer{TransferID: "t1", Files: []FileEntry{
-			{ID: 0, Path: "a.txt", Size: 10},
-			{ID: 1, Path: "dir/b.bin", Size: 1<<64 - 1},
-		}},
+		Offer{TransferID: "t1", ChunkSize: 1 << 20, Files: []FileEntry{
+			{ID: 0, Path: "a.txt", Size: 10, MTime: 1700000000123456789},
+			{ID: 1, Path: "dir/b.bin", Size: 1<<64 - 1, MTime: -1},
+		}, Dirs: []string{"dir", "dir/empty"}},
 		Accept{TransferID: "t1", Resume: map[uint32][]byte{1: {0xff, 0x01}}},
 		Accept{TransferID: "t2"},
 		Reject{TransferID: "t1", Reason: "no space"},
@@ -103,6 +107,8 @@ func TestReadMessageRejectsBadInput(t *testing.T) {
 		{"negative size", framed(`{"type":"OFFER","body":{"transferID":"t","files":[{"id":1,"path":"a","size":-5}]}}`), ErrMalformed},
 		{"trailing garbage", framed(`{"type":"DONE"}xx`), ErrMalformed},
 		{"missing body for HELLO", framed(`{"type":"HELLO"}`), ErrMalformed},
+		{"port too big", framed(`{"type":"HELLO","body":{"name":"a","version":"1","port":65536}}`), ErrMalformed},
+		{"negative port", framed(`{"type":"HELLO","body":{"name":"a","version":"1","port":-1}}`), ErrMalformed},
 		{"null body for PAIR", framed(`{"type":"PAIR","body":null}`), ErrMalformed},
 	}
 	for _, c := range cases {

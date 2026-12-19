@@ -1,0 +1,39 @@
+name: Release
+
+# When a release is published on GitHub (Releases → Draft a new release →
+# Publish), build the four binaries for that tag, test first, and attach them
+# with their SHA-256 checksums.
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: write # to attach files to the release
+
+jobs:
+  binaries:
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ github.event.release.tag_name }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.release.tag_name }}
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: go vet and tests
+        run: |
+          go vet ./...
+          go test -race ./...
+      - name: build
+        run: scripts/release.sh "$TAG"
+      - name: check the Linux binary reports the tag
+        run: |
+          out=$(./dist/cipher-linux-amd64 --version)
+          echo "$out"
+          [ "$out" = "cipher $TAG" ]
+      - name: attach to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$TAG" dist/cipher-* dist/SHA256SUMS --clobber --repo "$GITHUB_REPOSITORY"

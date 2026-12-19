@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cipher</title>
+<link rel="stylesheet" href="/style.css">
+<script type="module" src="/app.js"></script>
+</head>
+<body>
+<div class="app">
+  <header class="top">
+    <div class="brand">
+      <svg class="logo" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 4 5v6c0 5 3.4 9.4 8 11 4.6-1.6 8-6 8-11V5l-8-3Z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/><path d="m12 15 0-7M9 11l3-3 3 3" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      <span>Cipher</span>
+    </div>
+    <div class="me">
+      <span class="me-label">You are</span> <strong id="my-name">…</strong>
+      <button id="pair-open" class="btn small">Pair a device</button>
+      <button id="theme" class="icon-btn" title="Theme: follow the system" aria-label="Switch light or dark theme">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="5" fill="none" stroke="currentColor" stroke-width="2"/><path d="M12 7a5 5 0 0 1 0 10Z" fill="currentColor"/></svg>
+      </button>
+    </div>
+  </header>
+
+  <div id="offline" class="offline" hidden>Lost contact with Cipher. Is it still running? Reconnecting…</div>
+  <div id="pairing-banner" class="banner" hidden></div>
+
+  <section class="devices" aria-label="Nearby devices">
+    <div id="devices" class="bubbles"></div>
+    <div id="no-devices" class="empty-devices" hidden>
+      <div class="radar" aria-hidden="true"></div>
+      <p>Looking for devices on this network…</p>
+      <p class="muted">Open Cipher on the other computer, or <button id="pair-open-2" class="link">pair by code or link</button>.</p>
+    </div>
+  </section>
+
+  <svg id="guide" class="guide" aria-hidden="true"><line id="guide-line" x1="0" y1="0" x2="0" y2="0"/></svg>
+
+  <main class="middle" id="middle" aria-live="polite"></main>
+
+  <section class="dock" aria-label="Files to send">
+    <div id="dropzone" class="dropzone">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 16V4M7 9l5-5 5 5M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      <p><strong>Drop files or folders here</strong></p>
+      <p id="pick-row" class="pick-row">
+        <button id="pick-files" class="btn">Choose files</button>
+        <button id="pick-folder" class="btn">Choose folder</button>
+      </p>
+      <p class="muted small-print">Files go straight to the other computer, encrypted end to end. Nothing leaves this network.</p>
+    </div>
+    <div id="card" class="card" tabindex="0" role="button" hidden
+         aria-describedby="card-hint">
+      <div class="grip" aria-hidden="true"></div>
+      <div class="card-head">
+        <span id="card-title" class="card-title"></span>
+        <span class="card-actions">
+          <button id="card-add" class="btn small ghost">Add more</button>
+          <button id="card-clear" class="btn small ghost">Clear</button>
+        </span>
+      </div>
+      <div id="card-items" class="chips"></div>
+      <div id="card-hint" class="card-hint"></div>
+    </div>
+  </section>
+</div>
+
+<div id="drop-overlay" class="drop-overlay" hidden><div>Drop to add</div></div>
+<div id="dialogs"></div>
+<div id="toasts" class="toasts" role="status" aria-live="polite"></div>
+
+<dialog id="pair-dialog" class="sheet pair-sheet">
+  <form method="dialog" class="sheet-close-row"><button class="icon-btn" aria-label="Close">✕</button></form>
+  <h2>Pair a device</h2>
+  <div class="pair-cols">
+    <div class="pair-col">
+      <h3>Let the other device connect to you</h3>
+      <img id="qr" class="qr" alt="QR code with this device's link">
+      <p class="muted">Pairing code</p>
+      <p id="my-code" class="code"></p>
+      <p class="muted">Link</p>
+      <div class="link-row"><input id="my-link" readonly aria-label="This device's link"><button id="copy-link" class="btn small">Copy</button></div>
+      <p class="muted small-print">The code and link work once and change every 10 minutes. Address: <span id="my-addrs"></span></p>
+    </div>
+    <div class="pair-col">
+      <h3>Connect to the other device</h3>
+      <label for="in-link">Paste its link</label>
+      <div class="link-row"><input id="in-link" placeholder="cipher://…" autocomplete="off" spellcheck="false"><button id="go-link" class="btn small primary">Pair</button></div>
+      <p class="or">or</p>
+      <label for="in-addr">Its address and code</label>
+      <div class="link-row">
+        <input id="in-addr" placeholder="192.168.1.23:52987" autocomplete="off" spellcheck="false">
+        <input id="in-code" class="code-in" placeholder="123456" inputmode="numeric" maxlength="6" autocomplete="off" aria-label="6-digit code">
+        <button id="go-code" class="btn small primary">Pair</button>
+      </div>
+      <p class="muted small-print">With a code, you'll both check a 6-digit number next. Nearby devices at the top pair with one click.</p>
+    </div>
+  </div>
+</dialog>
+</body>
+</html>
