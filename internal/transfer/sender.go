@@ -95,8 +95,12 @@ func Send(ctx context.Context, conn *quic.Conn, path string, o Options) (Result,
 	wg.Go(func() {
 		h := blake3.New()
 		buf := make([]byte, 1<<20)
-		if _, err := io.CopyBuffer(h, io.NewSectionReader(f, 0, int64(size)), buf); err != nil {
-			s.fail(fmt.Errorf("transfer: hashing: %w", err))
+		n, err := io.CopyBuffer(h, io.NewSectionReader(f, 0, int64(size)), buf)
+		if err == nil && uint64(n) != size {
+			err = fmt.Errorf("file is now %d bytes, was %d (did it change?)", n, size)
+		}
+		if err != nil {
+			s.fail(fmt.Errorf("transfer: hashing %s: %w", name, err))
 			return
 		}
 		hashCh <- hex.EncodeToString(h.Sum(nil))

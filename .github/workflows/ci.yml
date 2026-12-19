@@ -31,6 +31,11 @@ jobs:
         run: go vet ./...
       - name: go test -race
         run: go test -race ./...
+      - name: fuzz (30 s per target)
+        if: runner.os == 'Linux'
+        run: |
+          go test -run XXX -fuzz '^FuzzReadMessage$' -fuzztime 30s ./internal/protocol/
+          go test -run XXX -fuzz '^FuzzReadChunk$' -fuzztime 30s ./internal/protocol/
 
   build:
     name: build ${{ matrix.goos }}-${{ matrix.goarch }}

@@ -409,6 +409,9 @@ func TestReceiverRefusesSymlinkedPart(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := os.Symlink(target, filepath.Join(dst, "f.bin.part")); err != nil {
+		if os.Getenv("CI") != "" { // CI must prove this protection on every OS
+			t.Fatal("cannot create symlink on CI:", err)
+		}
 		t.Skip("symlinks not available:", err)
 	}
 	sc, rc := newPair(t)

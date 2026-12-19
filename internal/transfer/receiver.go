@@ -93,7 +93,7 @@ func (r *receiver) run() (Result, error) {
 
 	// Accepted: only now do we touch the disk.
 	partPath := filepath.Join(r.dir, r.entry.Path+".part")
-	if r.f, err = createPart(partPath, r.entry.Size); err != nil {
+	if r.f, err = createPartFile(partPath, r.entry.Size); err != nil {
 		return res, s.fail(err)
 	}
 	if err := s.send(protocol.Accept{TransferID: offer.TransferID}); err != nil {
@@ -285,6 +285,9 @@ func (r *receiver) markWritten(nbytes uint64) {
 		close(r.allDone)
 	}
 }
+
+// createPartFile is createPart; tests swap it to simulate disk errors.
+var createPartFile = createPart
 
 // createPart creates the .part file at full size. It refuses to follow a
 // symlink or touch anything that is not a plain file, so a planted link
