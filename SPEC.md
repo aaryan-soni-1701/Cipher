@@ -26,9 +26,9 @@ Android or iOS, Wi-Fi Direct, Bluetooth, internet relay, accounts, cloud anythin
 - [ ] Works on the same Wi-Fi **and** over one laptop's hotspot.
 
 ### Security
-- [ ] **Ephemeral identity:** each app launch generates a fresh Ed25519 self-signed
+- [x] **Ephemeral identity:** each app launch generates a fresh Ed25519 self-signed
       certificate. No long-term keys in v1.
-- [ ] **Transport:** QUIC with TLS 1.3 (forward secrecy from ephemeral key exchange).
+- [x] **Transport:** QUIC with TLS 1.3 (forward secrecy from ephemeral key exchange).
 - [ ] **Authentication, two paths:**
   - *QR / code path:* the sender pins the receiver's certificate fingerprint from the QR code.
   - *Discovery path:* after the TLS handshake, both sides derive a **Short Authentication
@@ -48,6 +48,7 @@ Android or iOS, Wi-Fi Direct, Bluetooth, internet relay, accounts, cloud anythin
 - [ ] Send **files and folders** (folder structure preserved).
 - [ ] **Chunking:** 1 MiB chunks (configurable), framed as
       `[fileID u32][chunkIndex u64][length u32][data]`.
+      *(Stage 1: frame encode/decode with size checks done; chunking files is stage 2.)*
 - [ ] **Parallel streams:** one control stream plus N data streams (default 4, configurable).
 - [ ] **Stream to disk:** preallocate the destination `<name>.part` and write with `WriteAt`.
       Rename on completion.
@@ -125,7 +126,7 @@ header + configured chunk size).
 Build one stage at a time. **After each stage, stop.** The user tests it by hand (the
 "Try it" line) before the next stage starts. Day 1 = stages 1–3, day 2 = stages 4–6.
 
-### Stage 1: Foundation (~2 h)
+### Stage 1: Foundation (~2 h) ✅ done
 - `go mod init`, folder skeleton from CLAUDE.md, `.gitignore`, GitHub Actions CI running
   `go vet` and `go test -race`.
 - CI also **builds ready-to-run binaries** for Windows (amd64), macOS (arm64 + amd64) and
