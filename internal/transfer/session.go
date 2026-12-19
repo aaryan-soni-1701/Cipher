@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"sync"
 	"time"
 	"unicode/utf8"
@@ -51,7 +52,8 @@ type session struct {
 
 func newSession(ctx context.Context, conn *quic.Conn) *session {
 	s := &session{conn: conn}
-	s.ctx, s.cancel = context.WithCancel(context.Background())
+	// Values (but not cancellation) pass through to the handshake.
+	s.ctx, s.cancel = context.WithCancel(context.WithoutCancel(ctx))
 	// If the caller cancels (e.g. Ctrl-C), fail the session. Closing the
 	// connection unblocks every pending read and write at once.
 	s.stop = context.AfterFunc(ctx, func() { s.fail(ctx.Err()) })
@@ -162,7 +164,7 @@ func (s *session) exchangeHello(name string, port uint16, readFirst bool) (proto
 		if h.Version != Version {
 			return fmt.Errorf("%w: peer speaks version %q, we speak %q", ErrProtocol, h.Version, Version)
 		}
-		if len(h.Name) > 64 || !utf8.ValidString(h.Name) {
+		if len(h.Name) > 64 || !utf8.ValidString(h.Name) || hasControl(h.Name) {
 			return fmt.Errorf("%w: bad peer name", ErrProtocol)
 		}
 		peer = h
@@ -195,11 +197,15 @@ func peerErr(err error) error {
 		if ae.ErrorCode == codeBusy {
 			return ErrBusy
 		}
-		return fmt.Errorf("%w: %s", ErrCancelled, ae.ErrorMessage)
+		return fmt.Errorf("%w: %s", ErrCancelled, cleanPeerText(ae.ErrorMessage))
 	}
 	var idle *quic.IdleTimeoutError
 	if errors.As(err, &idle) {
 		return fmt.Errorf("%w: the other device stopped responding", ErrConnLost)
+	}
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() { // a read deadline (Options.SetupTimeout)
+		return fmt.Errorf("%w: the other device took too long to answer", ErrConnLost)
 	}
 	return err
 }

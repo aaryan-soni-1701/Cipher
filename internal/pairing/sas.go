@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
+	"time"
 
 	"github.com/aaryan-soni-1701/cipher/internal/protocol"
 	"github.com/aaryan-soni-1701/cipher/internal/transfer"
@@ -94,6 +95,13 @@ func runSAS(ctx context.Context, ch Channel, exporter []byte, initiator bool) (s
 	return number(exporter, theirs, mine), nil
 }
 
+// ConfirmWait is how long the number check may wait for the other person's
+// answer. Their app gives its user 2 minutes.
+const ConfirmWait = 3 * time.Minute
+
+// deadliner is a Channel whose reads can time out (transfer.Control).
+type deadliner interface{ SetReadDeadline(time.Time) error }
+
 func recvNonce(ch Channel) ([]byte, error) {
 	m, err := ch.Recv()
 	if err != nil {
@@ -114,6 +122,13 @@ func confirmNumbers(ctx context.Context, ch Channel, peer, num string, confirm C
 	type answer struct {
 		ok  bool
 		err error
+	}
+	// People take a while to compare numbers: the peer's answer may take as
+	// long as its user does (the receiver otherwise allows only a short wait
+	// per step). Cleared on return; the receiver sets its own limit again.
+	if d, ok := ch.(deadliner); ok {
+		_ = d.SetReadDeadline(time.Now().Add(ConfirmWait))
+		defer d.SetReadDeadline(time.Time{})
 	}
 	theirs := make(chan answer, 1)
 	askCtx, cancel := context.WithCancel(ctx)

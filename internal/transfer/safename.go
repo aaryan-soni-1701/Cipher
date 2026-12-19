@@ -26,10 +26,9 @@ func CheckName(name string) error {
 	case strings.HasSuffix(name, ".") || strings.HasSuffix(name, " "):
 		return bad("Windows strips a trailing dot or space")
 	}
-	for _, r := range name {
-		if r < 0x20 || r == 0x7f {
-			return bad("contains a control character")
-		}
+	if hasControl(name) {
+		// also C1 codes and text-direction overrides ("invoice\u202efdp.exe")
+		return bad("contains a control or text-direction character")
 	}
 	if isWindowsReserved(name) {
 		return bad("reserved device name on Windows")

@@ -129,6 +129,9 @@ func Dial(ctx context.Context, addr string, id *Identity, expected Fingerprint) 
 	if expected.IsZero() {
 		return nil, ErrNoPin
 	}
+	if err := checkLocal(addr); err != nil {
+		return nil, err
+	}
 	c, err := quic.DialAddr(ctx, addr, ClientTLSConfig(id, expected), quicConfig())
 	if err != nil {
 		return nil, fmt.Errorf("transport: dial %s: %w", addr, err)
@@ -143,6 +146,9 @@ func Dial(ctx context.Context, addr string, id *Identity, expected Fingerprint) 
 // from it. The caller MUST run that check (package pairing does) before
 // trusting the peer or sending anything secret.
 func DialForSAS(ctx context.Context, addr string, id *Identity) (*quic.Conn, error) {
+	if err := checkLocal(addr); err != nil {
+		return nil, err
+	}
 	tc := baseTLSConfig(id)
 	tc.ServerName = "cipher"
 	tc.InsecureSkipVerify = true // authenticated by the SAS instead; see above

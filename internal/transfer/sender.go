@@ -108,9 +108,9 @@ func Send(ctx context.Context, conn *quic.Conn, paths []string, o Options) (Resu
 	case protocol.Accept:
 		accept = r
 	case protocol.Reject:
-		return res, s.fail(fmt.Errorf("%w: %s", ErrRejected, r.Reason))
+		return res, s.fail(fmt.Errorf("%w: %s", ErrRejected, cleanPeerText(r.Reason)))
 	case protocol.Cancel:
-		return res, s.fail(fmt.Errorf("%w: %s", ErrCancelled, r.Reason))
+		return res, s.fail(fmt.Errorf("%w: %s", ErrCancelled, cleanPeerText(r.Reason)))
 	default:
 		return res, s.fail(fmt.Errorf("%w: expected ACCEPT, got %s", ErrProtocol, reply.Type()))
 	}
@@ -301,7 +301,7 @@ func Send(ctx context.Context, conn *quic.Conn, paths []string, o Options) (Resu
 					}
 				}
 			case protocol.Cancel:
-				return res, s.fail(fmt.Errorf("%w: %s", ErrCancelled, m.Reason))
+				return res, s.fail(fmt.Errorf("%w: %s", ErrCancelled, cleanPeerText(m.Reason)))
 			default:
 				return res, s.fail(fmt.Errorf("%w: unexpected %s", ErrProtocol, m.Type()))
 			}

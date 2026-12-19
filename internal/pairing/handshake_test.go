@@ -11,6 +11,7 @@ import (
 
 	"github.com/quic-go/quic-go"
 
+	"github.com/aaryan-soni-1701/cipher/internal/protocol"
 	"github.com/aaryan-soni-1701/cipher/internal/transfer"
 	"github.com/aaryan-soni-1701/cipher/internal/transport"
 )
@@ -265,4 +266,38 @@ func TestUnknownMethodRejected(t *testing.T) {
 		t.Fatalf("unknown method accepted: %v / %v", out.sendErr, out.recvErr)
 	}
 	assertNothingWritten(t, out.dst)
+}
+
+// People take time to compare numbers: a number check slower than the
+// receiver's setup limit still pairs.
+func TestSlowNumberCheckStillPairs(t *testing.T) {
+	slow := func(ctx context.Context, peer, number string) bool {
+		time.Sleep(2500 * time.Millisecond)
+		return true
+	}
+	r := newReceiver(t, slow)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	src, dst := t.TempDir(), t.TempDir()
+	path := filepath.Join(src, "hello.txt")
+	if err := os.WriteFile(path, []byte("hi"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	conn, err := transport.DialForSAS(ctx, r.addr, mustID(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rc := <-r.conns
+	recvErr := make(chan error, 1)
+	go func() {
+		_, err := transfer.Receive(ctx, rc, dst, transfer.Options{Handshake: r.srv.Handshake, SetupTimeout: time.Second})
+		recvErr <- err
+	}()
+	cli := Client{Method: protocol.PairSAS, Confirm: slow}
+	if _, err := transfer.Send(ctx, conn, []string{path}, transfer.Options{Handshake: cli.Handshake}); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	if err := <-recvErr; err != nil {
+		t.Fatalf("receive: %v", err)
+	}
 }

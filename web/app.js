@@ -133,6 +133,7 @@ function sendingNow() { return activeTransfers().some((x) => x.out); }
 
 function render() {
   $('my-name').textContent = S.me.name;
+  $('my-name').title = S.me.name; // full name when a narrow screen cuts it short
   for (const n of S.notices) {
     if (!seenNotices.has(n.id)) {
       seenNotices.add(n.id);
@@ -694,8 +695,10 @@ function renderPrompts() {
   let sheet;
   if (p.kind === 'number') {
     sheet = el('div', { class: 'sheet', role: 'alertdialog', 'aria-labelledby': 'dlg-t', 'aria-describedby': 'dlg-d', tabindex: '-1' },
-      el('h2', { id: 'dlg-t', text: 'Check the number' }),
-      el('p', { id: 'dlg-d', class: 'muted', text: 'Make sure ' + p.peer + ' shows exactly this number. If it doesn\'t, someone may be in the middle: choose "Doesn\'t match".' }),
+      el('h2', { id: 'dlg-t', text: p.from ? p.peer + ' wants to pair' : 'Check the number' }),
+      el('p', { id: 'dlg-d', class: 'muted', text: p.from
+        ? 'A computer at ' + p.from + ' calling itself "' + p.peer + '" asked to pair with you. Only continue if someone next to you just did that, and their screen shows exactly this number. Otherwise choose "Doesn\'t match".'
+        : 'Make sure ' + p.peer + ' shows exactly this number. If it doesn\'t, someone may be in the middle: choose "Doesn\'t match".' }),
       el('p', { class: 'number', text: p.number }),
       expires,
       el('div', { class: 'actions' },

@@ -189,6 +189,11 @@ func ValidateOffer(o protocol.Offer) error {
 		}
 		dirs[k] = true
 	}
+	for k := range dirs { // a listed folder's parents are folders too
+		for i := strings.LastIndexByte(k, '/'); i > 0; i = strings.LastIndexByte(k[:i], '/') {
+			dirs[k[:i]] = true
+		}
+	}
 	files := map[string]bool{}
 	ids := map[uint32]bool{}
 	var chunks uint64

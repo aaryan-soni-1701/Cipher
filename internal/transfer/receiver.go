@@ -136,22 +136,35 @@ func (r *receiver) run() (Result, error) {
 	s := r.s
 	var res Result
 	var err error
-	if s.ctl, err = s.conn.AcceptStream(s.ctx); err != nil {
+	// Until the offer arrives, every step from the sender has a time limit:
+	// we take one connection at a time, so a silent one would block us.
+	actx, cancel := context.WithTimeout(s.ctx, r.o.SetupTimeout)
+	s.ctl, err = s.conn.AcceptStream(actx)
+	cancel()
+	if err != nil {
+		if s.ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
+			err = fmt.Errorf("%w: the other device took too long to answer", ErrConnLost)
+		}
 		return res, s.fail(peerErr(err))
 	}
+	setup := func() { _ = s.ctl.SetReadDeadline(time.Now().Add(r.o.SetupTimeout)) }
+	setup()
 	peer, err := s.exchangeHello(r.o.Name, r.o.Port, true)
 	if err != nil {
 		return res, s.fail(err)
 	}
 	// Pairing: nothing below runs for a sender that isn't authorised.
+	setup()
 	if err := r.o.Handshake(s.ctx, &Control{Conn: s.conn, Peer: peer, s: s}); err != nil {
 		return res, s.fail(err)
 	}
+	setup() // the offer (or DONE) follows pairing at once
 	m, err := protocol.ReadMessage(s.ctl)
 	if err != nil {
 		return res, s.fail(peerErr(err))
 	}
-	if _, ok := m.(protocol.Done); ok { // pairing only: nothing offered
+	_ = s.ctl.SetReadDeadline(time.Time{}) // from here on, idle and silence checks apply
+	if _, ok := m.(protocol.Done); ok {    // pairing only: nothing offered
 		res.PairOnly = true
 		s.finish(nil)
 		s.linger() // closes our side of the stream; the sender then closes
@@ -193,6 +206,9 @@ func (r *receiver) run() (Result, error) {
 			return res, s.fail(err)
 		}
 	}
+	// Every .part gets its sidecar at once: a .part without one is never
+	// ours, so prepare can refuse to touch it.
+	r.saveAll()
 	if err := r.sendAccept(offer.TransferID); err != nil {
 		return res, s.fail(peerErr(err))
 	}
@@ -357,11 +373,11 @@ func (r *receiver) prepare(it *ritem) error {
 		if exists {
 			var err error
 			switch {
-			case fi.Mode().IsRegular(): // an old .part file
+			case fi.Mode().IsRegular() && scExists: // our own old .part file
 				err = r.root.Remove(it.stage)
 			case fi.IsDir() && scExists: // our own staging folder (it has our sidecar)
 				err = r.root.RemoveAll(it.stage)
-			default: // a symlink, or a folder we didn't make: never touch it
+			default: // a symlink, or a file or folder we didn't make: never touch it
 				return fmt.Errorf("%w: %s exists and was not made by Cipher; move it away and retry",
 					ErrBadName, it.stage)
 			}
@@ -487,7 +503,7 @@ func (r *receiver) onControl(m protocol.Message) error {
 	case protocol.Done:
 		// The sender may finish before its last chunks arrive; fine.
 	case protocol.Cancel:
-		return fmt.Errorf("%w: %s", ErrCancelled, m.Reason)
+		return fmt.Errorf("%w: %s", ErrCancelled, cleanPeerText(m.Reason))
 	default:
 		return fmt.Errorf("%w: unexpected %s", ErrProtocol, m.Type())
 	}

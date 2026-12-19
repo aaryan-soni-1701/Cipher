@@ -7,6 +7,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"io"
+	"net"
 	"strings"
 	"testing"
 	"time"
@@ -258,5 +259,30 @@ func TestExporterMatchesAcrossConnection(t *testing.T) {
 	}
 	if fp, err := PeerFingerprint(c1); err != nil || fp != server.Fingerprint {
 		t.Fatalf("unpinned dial: peer %v, %v", fp, err)
+	}
+}
+
+// Cipher never contacts anything outside the local network, even when a
+// pasted link or a fake mDNS answer names a public address or a host name.
+func TestDialOnlyLocalAddresses(t *testing.T) {
+	id := mustIdentity(t)
+	for _, addr := range []string{"8.8.8.8:4242", "[2001:4860:4860::8888]:4242", "example.com:4242", "1.1.1.1:1"} {
+		ctx := ctxTimeout(t, 2*time.Second)
+		if _, err := Dial(ctx, addr, id, id.Fingerprint); !errors.Is(err, ErrNotLocal) {
+			t.Errorf("Dial(%s) = %v, want ErrNotLocal", addr, err)
+		}
+		if _, err := DialForSAS(ctx, addr, id); !errors.Is(err, ErrNotLocal) {
+			t.Errorf("DialForSAS(%s) = %v, want ErrNotLocal", addr, err)
+		}
+	}
+	for _, ip := range []string{"127.0.0.1", "::1", "10.1.2.3", "172.20.10.2", "192.168.137.1", "169.254.9.9", "100.64.0.1", "fd00::1", "fe80::1"} {
+		if !IsLocal(net.ParseIP(ip)) {
+			t.Errorf("IsLocal(%s) = false, want true", ip)
+		}
+	}
+	for _, ip := range []string{"8.8.8.8", "172.32.0.1", "100.128.0.1", "2001:db8::1", "224.0.0.251", "0.0.0.0"} {
+		if IsLocal(net.ParseIP(ip)) {
+			t.Errorf("IsLocal(%s) = true, want false", ip)
+		}
 	}
 }

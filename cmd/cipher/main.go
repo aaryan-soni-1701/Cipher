@@ -373,7 +373,7 @@ func receiveOne(ctx context.Context, conn *quic.Conn, dir, name string, srv *pai
 func printFailures(res transfer.Result) {
 	for _, f := range res.Files {
 		if f.Hash != "" && !f.Verified {
-			fmt.Fprintf(os.Stderr, "  ✗ %s failed its integrity check\n", f.Path)
+			fmt.Fprintf(os.Stderr, "  ✗ %q failed its integrity check\n", f.Path)
 		}
 	}
 }

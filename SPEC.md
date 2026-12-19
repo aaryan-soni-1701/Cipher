@@ -26,6 +26,9 @@ Android or iOS, Wi-Fi Direct, Bluetooth, internet relay, accounts, cloud anythin
       *(Changed from `code=`: the link carries a long one-time key, never the 6-digit code, so a
       hand-typed code can't be relayed by a man in the middle to skip the number check.)*
 - [ ] Works on the same Wi-Fi **and** over one laptop's hotspot.
+      *(Not yet tried on real hardware. Passed in simulation (stage 6): two network namespaces
+      joined by a virtual cable, shaped like Wi-Fi (300 Mbit/s, 1% loss) and a hotspot
+      (50 Mbit/s, 2% loss), with 8 s and 45 s dropouts and with mDNS blocked; hashes matched.)*
 
 ### Security
 - [x] **Ephemeral identity:** each app launch generates a fresh Ed25519 self-signed
@@ -42,7 +45,9 @@ Android or iOS, Wi-Fi Direct, Bluetooth, internet relay, accounts, cloud anythin
       before the receiver will show an offer on the **manual** path. Max 5 attempts (counted
       across all connections), then the code rotates; it also rotates after use and after
       10 minutes. On the **discovery** path there's no code: the receiver's user confirming the
-      matching number authorises the sender. Pairing lasts for the app run, both directions.
+      matching number authorises the sender.
+      *(The receiver can't tell the two paths apart, so the number check is what protects both;
+      an incoming number check says it was started by the other computer and shows its IP.)* Pairing lasts for the app run, both directions.
       *(The receiver remembers paired devices for its run; "both directions" needs one process
       that both sends and receives, which is the stage 5 app. The CLI starts a fresh identity
       per `send`.)*
@@ -52,7 +57,12 @@ Android or iOS, Wi-Fi Direct, Bluetooth, internet relay, accounts, cloud anythin
 - [x] **Untrusted input:** sanitise every path (no `..`, absolute paths, drive letters or
       symlinks); cap message sizes; check that file sizes and chunk indices are in range;
       check free disk space before accepting.
-      *(Free space counts only the bytes still to receive, plus 1% and 1 MiB of headroom.)*
+      *(Free space counts only the bytes still to receive, plus 1% and 1 MiB of headroom.
+      Stage 6 review: names with control or text-direction characters are refused; the peer's
+      free-text reasons are never shown (only Cipher's own fixed reasons); before an offer, each
+      step from the sender has a 20 s limit (3 min during the number check), so a silent
+      connection can't block the app; Cipher only dials local-network IP addresses; another
+      program's `<name>.part` file is never replaced.)*
 - [x] **Local UI hardening:** bind to 127.0.0.1, random token in the URL, `Host` header check.
       *(The URL's token is one-time: it becomes an HttpOnly, SameSite=Strict session cookie and a
       new link replaces it. Changes also need a same-origin `Origin`; strict CSP, no inline code.)*
@@ -210,12 +220,28 @@ Build one stage at a time. **After each stage, stop.** The user tests it by hand
   keyboard (↑) needed no number check; swipe without a paired device was blocked; the used login
   link was refused. Not testable here: real file dialogs, trackpad/touch, two laptops.
 
-### Stage 6: Finish and ship (~2–3 h)
+### Stage 6: Finish and ship (~2–3 h) ✅ done (simulated; no second laptop)
 - `bench` skill: tune chunk size and stream count; record numbers.
 - `security-review` skill in a fresh session; fix every Critical and High finding.
 - README (pitch, GIF, how it works, privacy, benchmarks, v2 roadmap), release builds.
 - **You'll have:** v1 on GitHub, ready to demo.
 - **Try it:** a 60-second demo run from scratch on two laptops.
+- *Measured (cloud VM, 4 vCPUs):* `scripts/bench.sh --netns 1gbit` (two network namespaces,
+  virtual cable capped at 1 Gbit/s, iperf3 958 Mbit/s): 113–115 MB/s for every chunk size ×
+  stream count (≈ 96% of the link); 1,000 × 100 KB files 118 MB/s. Localhost is CPU-bound
+  (250–330 MB/s, differences within noise). Defaults kept (1 MiB × 4 streams, ~28 MiB RSS;
+  4 MiB × 8 uses ~80 MiB). 5 GiB file verified with peak RSS 25 / 30 MiB. Only local
+  connections seen (`ss`: UDP listeners and 127.0.0.1 TCP; the page made no other request).
+- *Security review* (independent agent, attacker on the LAN and a malicious website): no
+  Critical; fixed High H1 (a peer's reason text with terminal escape codes printed by the CLI)
+  and Medium M1 (a silent connection held the app busy), M2 (incoming number check didn't say
+  who started it), M3 (a fake mDNS answer could rename, redirect and unpair a paired device);
+  fixed Low L1 (another program's `.part` file replaced), L2 (control and bidi characters in
+  names), L3 (folder under a file in an offer), L4 (dialling non-LAN addresses). L5, L6 and
+  code-rotation by wrong guesses are in v2. Each fix has a regression test; the reviewer's
+  proof-of-concept tests no longer reproduce.
+- *Not done on hardware:* the 60-second demo on two laptops (the user has one); the README
+  GIF was recorded from two app instances in one network namespace instead.
 
 ## Test plan
 - **Unit:** protocol framing round-trips; malformed or oversized messages rejected; path
@@ -257,3 +283,9 @@ Build one stage at a time. **After each stage, stop.** The user tests it by hand
 - Resume without re-reading already-verified files on the sender (cache hashes)
 - Dropping files without the staging copy (stream them from the browser on demand)
 - Changing the download folder from the page (v1: `--dir`)
+- From the stage 6 security review (Low, not fixed in v1): pass the login link to the browser
+  without putting it on a command line (other local users can read it); advertise only
+  addresses on LAN interfaces and pick the link's IP by the default route (v1 lists every
+  non-loopback IPv4, VPN and Docker ones included); count wrong pairing codes per sender so a
+  stranger can't keep rotating the code and link; ask "Allow?" before showing an incoming
+  number check, or accept incoming pairing only while the pairing sheet is open

@@ -47,7 +47,7 @@ func Pair(ctx context.Context, conn *quic.Conn, o Options) (protocol.Hello, erro
 		}
 	default:
 		if c, ok := m.(protocol.Cancel); ok {
-			return peer, s.fail(fmt.Errorf("%w: %s", ErrCancelled, c.Reason))
+			return peer, s.fail(fmt.Errorf("%w: %s", ErrCancelled, cleanPeerText(c.Reason)))
 		}
 		return peer, s.fail(fmt.Errorf("%w: unexpected %s after pairing", ErrProtocol, m.Type()))
 	}

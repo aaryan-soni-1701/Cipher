@@ -19,7 +19,9 @@ const (
 	DefaultChunkSize = 1 << 20
 	MaxChunkSize     = 4 << 20
 	DefaultStreams   = 4
-	MaxStreams       = 16
+	// DefaultSetupTimeout: see Options.SetupTimeout.
+	DefaultSetupTimeout = 20 * time.Second
+	MaxStreams          = 16
 	// MaxChunks caps the total chunks in one offer, so resume bitmaps fit in
 	// one ACCEPT message (512 KiB of bits; 4 TiB at 1 MiB chunks).
 	MaxChunks = 1 << 22
@@ -84,6 +86,12 @@ type Options struct {
 	// FileVerified or FileFailed once known. Called from several goroutines
 	// at once, like OnProgress.
 	OnFile func(index int, done uint64, state FileState)
+	// SetupTimeout limits how long the receiver waits for each step from
+	// the sender before an offer: opening the connection's control stream,
+	// HELLO, the pairing messages and the OFFER. A sender that goes quiet
+	// would otherwise keep the receiver busy for good. 0 means
+	// DefaultSetupTimeout.
+	SetupTimeout time.Duration
 }
 
 // FileState is where one file of a transfer stands.
@@ -124,6 +132,11 @@ type Control struct {
 // Send writes one control message.
 func (c *Control) Send(m protocol.Message) error { return peerErr(c.s.send(m)) }
 
+// SetReadDeadline changes how long Recv waits. The receiver gives each step
+// before an offer Options.SetupTimeout; a handshake that waits for a person
+// (the number check) extends it, and clears it with the zero time.
+func (c *Control) SetReadDeadline(t time.Time) error { return c.s.ctl.SetReadDeadline(t) }
+
 // Recv reads one control message. A CANCEL from the peer becomes an error.
 func (c *Control) Recv() (protocol.Message, error) {
 	m, err := protocol.ReadMessage(c.s.ctl)
@@ -131,12 +144,15 @@ func (c *Control) Recv() (protocol.Message, error) {
 		return nil, peerErr(err)
 	}
 	if cm, ok := m.(protocol.Cancel); ok {
-		return nil, fmt.Errorf("%w: %s", ErrCancelled, cm.Reason)
+		return nil, fmt.Errorf("%w: %s", ErrCancelled, cleanPeerText(cm.Reason))
 	}
 	return m, nil
 }
 
 func (o Options) withDefaults() (Options, error) {
+	if o.SetupTimeout <= 0 {
+		o.SetupTimeout = DefaultSetupTimeout
+	}
 	if o.ChunkSize == 0 {
 		o.ChunkSize = DefaultChunkSize
 	}

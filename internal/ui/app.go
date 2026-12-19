@@ -97,6 +97,7 @@ type prompt struct {
 	kind     string // "number" or "offer"
 	peer     string
 	number   string
+	from     string // incoming number check: the other computer's IP
 	offer    transfer.OfferInfo
 	deadline time.Time
 	answer   chan bool // buffered: the first answer wins
@@ -267,7 +268,15 @@ func (a *App) mergePeers(peers []discovery.Peer) {
 			d = &device{fp: p.FP}
 			a.devices[p.FP] = d
 		}
-		d.name, d.addr, d.seen = p.Name, p.Addr, now
+		d.seen = now
+		// Anyone can answer mDNS with a paired device's fingerprint (it's
+		// public), so a paired device's name and address only change from
+		// connections that proved who they are (rememberPeer).
+		if !d.paired {
+			d.name, d.addr = p.Name, p.Addr
+		} else if d.addr == "" {
+			d.addr = p.Addr // a hint: the pinned dial still checks who answers
+		}
 	}
 	for fp, d := range a.devices {
 		if !d.paired && now.Sub(d.seen) > forgetAfter {
@@ -369,10 +378,17 @@ func (a *App) Answer(id string, ok bool) error {
 	return errors.New("that question has expired")
 }
 
-// confirmNumber is the pairing.Confirmer for both directions.
+// confirmNumber is the pairing.Confirmer for both directions. A number
+// check the other computer started carries its IP (see receive), so the page
+// can say who is asking.
 func (a *App) confirmNumber(ctx context.Context, peer, number string) bool {
-	return a.ask(ctx, &prompt{kind: "number", peer: peer, number: number})
+	from, _ := ctx.Value(fromKey{}).(string)
+	return a.ask(ctx, &prompt{kind: "number", peer: peer, number: number, from: from})
 }
+
+// fromKey marks a context as handling an incoming connection; the value is
+// the other computer's IP.
+type fromKey struct{}
 
 // ---- Receiving ----
 
@@ -384,6 +400,9 @@ func (a *App) receive(ctx context.Context, conn *quic.Conn) {
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	if u, ok := conn.RemoteAddr().(*net.UDPAddr); ok {
+		ctx = context.WithValue(ctx, fromKey{}, u.IP.String())
+	}
 	var x *xfer
 	var peerName string
 	handshake := func(ctx context.Context, c *transfer.Control) error {
@@ -854,6 +873,7 @@ type promptJSON struct {
 	Kind      string   `json:"kind"`
 	Peer      string   `json:"peer"`
 	Number    string   `json:"number,omitempty"`
+	From      string   `json:"from,omitempty"` // number check started by the other computer, at this IP
 	Items     []string `json:"items,omitempty"`
 	Files     int      `json:"files,omitempty"`
 	Size      uint64   `json:"size,omitempty"`
@@ -934,7 +954,7 @@ func (a *App) snapshot() stateJSON {
 	}
 	s.Prompts = []promptJSON{}
 	for _, p := range a.prompts {
-		pj := promptJSON{ID: p.id, Kind: p.kind, Peer: p.peer, Number: p.number,
+		pj := promptJSON{ID: p.id, Kind: p.kind, Peer: p.peer, Number: p.number, From: p.from,
 			ExpiresIn: p.deadline.Sub(now).Milliseconds()}
 		if p.kind == "offer" {
 			pj.Items, pj.Files, pj.Size, pj.Needed = p.offer.Items, p.offer.Files, p.offer.Size, p.offer.Needed
