@@ -240,6 +240,9 @@ Build one stage at a time. **After each stage, stop.** The user tests it by hand
   names), L3 (folder under a file in an offer), L4 (dialling non-LAN addresses). L5, L6 and
   code-rotation by wrong guesses are in v2. Each fix has a regression test; the reviewer's
   proof-of-concept tests no longer reproduce.
+- *Release:* `scripts/release.sh` builds the four binaries and `SHA256SUMS`; publishing a
+  release on GitHub runs `.github/workflows/release.yml`, which tests, builds for that tag and
+  attaches them.
 - *Not done on hardware:* the 60-second demo on two laptops (the user has one); the README
   GIF was recorded from two app instances in one network namespace instead.
 
