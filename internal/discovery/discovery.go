@@ -18,7 +18,6 @@ import (
 	"net"
 	"regexp"
 	"strings"
-	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -30,11 +29,10 @@ import (
 const Service = "_cipher._udp"
 
 const (
-	domain      = "local."
-	txtVersion  = "1"
-	maxNameLen  = 64
-	maxPeers    = 64 // ignore floods of fake advertisements beyond this
-	entryBuffer = 32
+	domain     = "local."
+	txtVersion = "1"
+	maxNameLen = 64
+	maxPeers   = 64 // ignore floods of fake advertisements beyond this
 )
 
 // quiet discards the mdns library's logging (it would otherwise print to
@@ -129,44 +127,37 @@ func parseTXT(fields []string) (id, name string, ok bool) {
 
 // Browse lists Cipher devices that answer within wait, skipping selfID.
 func Browse(ctx context.Context, wait time.Duration, selfID string) ([]Peer, error) {
-	entries := make(chan *mdns.ServiceEntry, entryBuffer)
-	var (
-		mu    sync.Mutex
-		peers []Peer
-		seen  = map[string]bool{}
-	)
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		for e := range entries {
-			id, name, ok := parseTXT(e.InfoFields)
-			if !ok || id == selfID || seen[id] || e.Port < 1 || e.Port > 65535 {
-				continue
-			}
-			var ip net.IP
-			switch {
-			case e.AddrV4 != nil:
-				ip = e.AddrV4
-			case e.AddrV6IPAddr != nil && e.AddrV6IPAddr.Zone == "":
-				ip = e.AddrV6IPAddr.IP
-			default:
-				continue
-			}
-			mu.Lock()
-			if len(peers) < maxPeers {
-				seen[id] = true
-				peers = append(peers, Peer{ID: id, Name: name, Addr: net.JoinHostPort(ip.String(), fmt.Sprint(e.Port))})
-			}
-			mu.Unlock()
-		}
-	}()
+	// The mdns library sends each result as a pointer and may keep writing
+	// to it while the query runs, so results are only read after the query
+	// has finished. Its sends never block (extra results are dropped), so
+	// the buffer bounds how many we keep.
+	entries := make(chan *mdns.ServiceEntry, maxPeers)
 	qctx, cancel := context.WithTimeout(ctx, wait)
 	defer cancel()
 	err := mdns.QueryContext(qctx, &mdns.QueryParam{
 		Service: Service, Domain: "local", Timeout: wait, Entries: entries, Logger: quiet,
 	})
 	close(entries)
-	<-done
+
+	var peers []Peer
+	seen := map[string]bool{}
+	for e := range entries {
+		id, name, ok := parseTXT(e.InfoFields)
+		if !ok || id == selfID || seen[id] || e.Port < 1 || e.Port > 65535 {
+			continue
+		}
+		var ip net.IP
+		switch {
+		case e.AddrV4 != nil:
+			ip = e.AddrV4
+		case e.AddrV6IPAddr != nil && e.AddrV6IPAddr.Zone == "":
+			ip = e.AddrV6IPAddr.IP
+		default:
+			continue
+		}
+		seen[id] = true
+		peers = append(peers, Peer{ID: id, Name: name, Addr: net.JoinHostPort(ip.String(), fmt.Sprint(e.Port))})
+	}
 	if err != nil && len(peers) == 0 {
 		return nil, fmt.Errorf("discovery: %w", err)
 	}
