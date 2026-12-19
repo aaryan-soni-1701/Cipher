@@ -1,0 +1,15 @@
+{
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "Edit|MultiEdit|Write",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "cd \"$CLAUDE_PROJECT_DIR\" && [ -f go.mod ] && gofmt -w . && go vet ./... 2>&1 | tail -20; exit 0"
+          }
+        ]
+      }
+    ]
+  }
+}
